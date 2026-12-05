@@ -28,7 +28,7 @@ A self-contained, zero-subscription OSINT workstation built in Python with a liv
 
 ## Quick Install
 ```bash
-git clone https://github.com/jihaz-osint.git
+git clone https://https://github.com
 
 cd jihaz-osint
 ./install.sh
