@@ -1,0 +1,842 @@
+#!/usr/bin/env python3
+import os, random, re, shutil, signal, sqlite3, subprocess, sys, select, termios, tty, urllib.parse, urllib.request, json, webbrowser
+from datetime import datetime
+from rich.align import Align
+from rich.box import HEAVY, SQUARE
+from rich.console import Console
+from rich.live import Live
+from rich.panel import Panel
+from rich.prompt import Prompt
+from rich.table import Table
+from rich.text import Text
+
+console = Console()
+BASE_OUT = os.path.expanduser("~/osint_cases")
+DB_PATH = os.path.join(BASE_OUT, "intel.db")
+os.makedirs(BASE_OUT, exist_ok=True)
+
+CRIMSON = "bold #a855f7"
+ARTERIAL = "#581c87"
+ALERT = "bold #c084fc"
+WHITE = "bold #ffffff"
+STEEL = "#6e6e78"
+_resized, TOR_ENABLED, TOR_IP = False, False, ""
+
+def init_db():
+    with sqlite3.connect(DB_PATH) as c:
+        c.execute("CREATE TABLE IF NOT EXISTS entities (id INTEGER PRIMARY KEY, ts TEXT, case_name TEXT, etype TEXT, val TEXT, src TEXT)")
+
+def log_entity(cn, et, val, src):
+    if val and val != "None":
+        with sqlite3.connect(DB_PATH) as c:
+            c.execute("INSERT INTO entities (ts, case_name, etype, val, src) VALUES (?,?,?,?,?)", (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), cn, et, str(val), src))
+
+def http_get(url, timeout=15):
+    """Routes HTTP GET through Tor (proxychains4 + curl) when TOR_ENABLED is active."""
+    if TOR_ENABLED and shutil.which("proxychains4") and shutil.which("curl"):
+        return subprocess.check_output(
+            ["proxychains4", "-q", "curl", "-sL", "--max-time", str(timeout), "-A", "OSINT-Core/1.0", url],
+            text=True,
+        )
+    req = urllib.request.Request(url, headers={"User-Agent": "OSINT-Core/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+def write_dossier(out_dir, title, sections):
+    h = ["<html><body style='background:#040406;color:#f5f5f5;font-family:monospace;padding:28px'><h1 style='color:#a855f7;border-bottom:2px solid #581c87;padding-bottom:8px'>JIHĀZ AL-ISTIKHBĀRĀT   " + title + "</h1>"]
+    for s, items in sections.items():
+        h.append("<h2 style='color:#c084fc;margin-top:20px'>" + s + "</h2><ul style='background:#0b0b0f;padding:14px 28px;border-left:3px solid #a855f7'>" + "".join("<li>" + str(i) + "</li>" for i in (items or ["NONE"])) + "</ul>")
+    open(os.path.join(out_dir, "DOSSIER.html"), "w", encoding="utf-8").write("\n".join(h) + "</body></html>")
+
+def _on_resize(s, f):
+    global _resized
+    _resized = True
+
+signal.signal(signal.SIGWINCH, _on_resize)
+
+def build_header(tick, paused):
+    tw = console.size.width
+    now = datetime.now().strftime("%H:%M:%S")
+    bar_w = max(14, min(48, tw - 32))
+    pulse = "█▓▒░  ░▒▓█"
+    stream = "".join(pulse[(tick + i) % len(pulse)] for i in range(bar_w))
+    hex_dump = " ".join(f"{random.randint(0, 255):02X}" for _ in range(max(4, min(14, (tw - 32) // 3))))
+
+    st = Text()
+    for tn in ["bbot", "maigret", "holehe", "exiftool", "IG-detective"]:
+        ok = shutil.which(tn) is not None
+        st.append(f"[{tn.upper() if ok else tn.upper() + ':OFF'}] ", style=WHITE if ok else CRIMSON)
+
+    top_inv = Align.center(Text("ʙɪsᴍɪʟʟᴀʜ ᴀʟ-ʀᴀʜᴍᴀɴ ᴀʟ-ʀᴀʜɪᴍ   •   ᴀʟ-‘ᴀʟɪᴍ ᴍᴀʟɪᴋ ᴀʟ-‘ᴀʀsʜ ᴀʟ-‘ᴀᴢɪᴍ", style=WHITE))
+    title = "▓▓▓ JIHĀZ AL-ISTIKHBĀRĀT   RECONNAISSANCE ▓▓▓" if tw >= 54 else "JIHĀZ AL-ISTIKHBĀRĀT"
+
+    hud = Text()
+    hud.append(f"{title}\n", style=CRIMSON)
+    hud.append(f"{'━' * min(tw - 6, 78)}\n", style=ARTERIAL)
+    hud.append("POSTURE  :: ", style=STEEL)
+    hud.append("ACTIVE   READY", style=ALERT)
+    hud.append("   [PAUSED]\n" if paused else "\n", style=WHITE)
+    hud.append("TIME/NET :: ", style=STEEL)
+    hud.append(f"{now}   ", style=WHITE)
+    hud.append(f"TOR ROUTING: {TOR_IP}\n" if TOR_ENABLED else "DIRECT EXPOSURE [UNMASKED]\n", style=WHITE if TOR_ENABLED else CRIMSON)
+    hud.append("SIGNAL   :: ", style=STEEL)
+    hud.append(f"{stream}\n", style=CRIMSON)
+    hud.append("STREAM   :: ", style=STEEL)
+    hud.append(f"{hex_dump}\n", style=ARTERIAL)
+    hud.append("ENGINES  :: ", style=STEEL)
+    hud.append_text(st)
+
+    outer = Table.grid(expand=True)
+    outer.add_row(top_inv)
+    outer.add_row(Text(""))
+    outer.add_row(hud)
+    return Panel(outer, box=HEAVY, border_style="#a855f7", padding=(0, 1))
+
+def build_menu():
+    cmp = not (console.size.width >= 84)
+    t = Table(show_header=False, box=SQUARE, border_style="#581c87", expand=True)
+    rows = [
+        ("OP-01", "USERNAME DEEP RECON", "MAIGRET   3,000+ PLATFORMS + HTML REPORT"),
+        ("OP-02", "EMAIL & BREACH INTEL", "HOLEHE   120+ SERVICES + XPOSEDORNOT LEAKS"),
+        ("OP-03", "DOMAIN ATTACK SURFACE", "BBOT   SUBDOMAINS, CLOUD, TECH & SECRETS"),
+        ("OP-04", "FULL PERSON PIVOT", "CHAINED EMAIL + USERNAME + UNIFIED DOSSIER"),
+        ("OP-05", "PHONE SIGNAL INTEL", "CARRIER, LINE TYPE, REGION, TIMEZONE + DORKS"),
+        ("OP-06", "IP & CVE INFRASTRUCTURE", "SHODAN INTERNETDB PORTS, CVES & ASN/GEO"),
+        ("OP-07", "FILE & EXIF FORENSICS", "IMAGES, PDF & OFFICE METADATA / GPS COORDS"),
+        ("OP-08", "WAYBACK & DORK ENGINE", "ARCHIVED ENDPOINTS, SENSITIVE PATHS & DORKS"),
+        ("OP-09", "INSTAGRAM OSINT", "IG-DETECTIVE   PROFILE, FOLLOWERS & METADATA"),
+    ]
+    for k, n, d in rows:
+        t.add_row(f"[{CRIMSON}][{k[-1]}][/{CRIMSON}]", f"[{WHITE}]{n}[/{WHITE}]") if cmp else t.add_row(f"[{CRIMSON}][{k}][/{CRIMSON}]", f"[{WHITE}]{n}[/{WHITE}]", f"[{STEEL}]{d}[/{STEEL}]")
+    if cmp:
+        t.add_row(f"[{ALERT}][W/D/P/A/H/L/Z][/{ALERT}]", f"[{WHITE}]CRYPTO / DARKWEB / TG / GEOINT / ORIGIN / CHRONINT / AI[/{WHITE}]")
+        t.add_row(f"[{ALERT}][F/G/S/C/T/0][/{ALERT}]", f"[{WHITE}]SPIDERFOOT / NEXUS / DB / DOSSIERS / TOR / EXIT[/{WHITE}]")
+    else:
+        t.add_row(f"[{ALERT}][INTEL+][/{ALERT}]", f"[{WHITE}][W] CRYPTO  [D] DARKWEB  [P] TG/VIS  [A] GEOINT  [H] ORIGIN  [L] CHRONINT  [Z] AI-BRIEF[/{WHITE}]", f"[{STEEL}]BTC/ETH • AHMIA/CRT.SH • TG/LENS[/{STEEL}]")
+        t.add_row(f"[{ALERT}][ACTIONS][/{ALERT}]", f"[{WHITE}][F] SPIDERFOOT   [G] NEXUS   [S] INTEL-DB   [C] DOSSIERS   [T] TOR[/{WHITE}]", f"[{CRIMSON}][0] EXIT[/{CRIMSON}]")
+    return t
+
+def toggle_tor():
+    global TOR_ENABLED, TOR_IP
+    if TOR_ENABLED:
+        TOR_ENABLED, TOR_IP = False, ""; return
+    import socket, time
+    console.print(f"\n[{ALERT}][*][/{ALERT}] ENGAGING TOR CIRCUIT (127.0.0.1:9050)...")
+    def port_open():
+        try:
+            with socket.create_connection(("127.0.0.1", 9050), timeout=1): return True
+        except Exception: return False
+    if not port_open():
+        subprocess.run(["sudo", "systemctl", "start", "tor"], check=False)
+        for _ in range(10):
+            if port_open(): break
+            time.sleep(1)
+    if not port_open():
+        console.print(f"[{CRIMSON}][!] TOR DAEMON OFFLINE ON 9050.[/{CRIMSON}]"); time.sleep(1.5); return
+    try:
+        out = subprocess.check_output(["proxychains4", "-q", "curl", "-s", "--max-time", "12", "https://check." + "torproject.org/api/ip"], text=True)
+        info = json.loads(out)
+        if info.get("IsTor"):
+            TOR_ENABLED, TOR_IP = True, info.get("IP", "ACTIVE")
+            console.print(f"[{WHITE}][✓] TOR EXIT LOCKED :: {TOR_IP}[/{WHITE}]"); time.sleep(1); return
+    except Exception: pass
+    TOR_ENABLED, TOR_IP = True, "127.0.0.1:9050"
+    console.print(f"[{WHITE}][✓] TOR SOCKS5 ACTIVE :: 127.0.0.1:9050[/{WHITE}]"); time.sleep(1)
+
+def launch_spiderfoot():
+    import socket, time
+    sf_dir = os.path.expanduser("~/.local/share/spiderfoot")
+    sf_py = os.path.join(sf_dir, ".venv/bin/python")
+    sf_script = os.path.join(sf_dir, "sf.py")
+    if not os.path.exists(sf_script):
+        console.print(f"[{CRIMSON}][!] SPIDERFOOT NOT FOUND AT {sf_dir}[/{CRIMSON}]"); return
+    def ready():
+        try:
+            with socket.create_connection(("127.0.0.1", 5001), timeout=0.5): return True
+        except Exception: return False
+    if not ready():
+        py_bin = sf_py if os.path.exists(sf_py) else "python3"
+        cmd = [py_bin, sf_script, "-l", "127.0.0.1:5001"]
+        if TOR_ENABLED and shutil.which("proxychains4"): cmd = ["proxychains4", "-q"] + cmd
+        console.print(f"[{WHITE}][*] INITIALIZING SPIDERFOOT ENGINE ON 127.0.0.1:5001 ...[/{WHITE}]")
+        proc = subprocess.Popen(cmd, cwd=sf_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for _ in range(15):
+            if ready(): break
+            if proc.poll() is not None:
+                err = (proc.stderr.read() or proc.stdout.read() or "").strip()
+                console.print(f"[{CRIMSON}][!] SPIDERFOOT FAILED TO START:\n{err[-600:]}[/{CRIMSON}]"); return
+            time.sleep(0.5)
+    if ready():
+        webbrowser.open("http://127.0.0.1:5001")
+        console.print(f"[{WHITE}][✓] SPIDERFOOT LIVE AT http://127.0.0.1:5001[/{WHITE}]")
+    else:
+        console.print(f"[{CRIMSON}][!] TIMEOUT WAITING FOR PORT 5001.[/{CRIMSON}]")
+
+def run_ig_detective():
+    bin_path = shutil.which("IG-detective") or shutil.which("ig-detective")
+    if not bin_path:
+        console.print(f"[{CRIMSON}][!] IG-detective NOT FOUND IN PATH[/{CRIMSON}]"); return
+    run_cmd([bin_path], "OP-09   IG-DETECTIVE")
+
+def crypto_intel(addr, out_dir, cn):
+    console.rule(f"[{CRIMSON}]OP-10   CRYPTO WALLET TRACE :: {addr}[/{CRIMSON}]")
+    summary = []
+    if addr.startswith("0x") and len(addr) == 42:
+        try:
+            data = json.loads(http_get("https://api." + f"https://blockcypher.com{addr}/balance"))
+            bal_eth = data.get("balance", 0) / 1e18
+            rec_eth = data.get("total_received", 0) / 1e18
+            txs = data.get("n_tx", 0)
+            summary = [f"CHAIN    :: ETHEREUM (ETH)", f"ADDRESS  :: {addr}", f"BALANCE  :: {bal_eth:.6f} ETH", f"RECEIVED :: {rec_eth:.6f} ETH", f"TX COUNT :: {txs}", f"EXPLORER :: https://etherscan.io{addr}"]
+        except Exception as e:
+            summary = [f"ETH LOOKUP ERROR :: {e}"]
+    else:
+        try:
+            data = json.loads(http_get("https://mempool." + f"space/api/address/{addr}"))
+            cs = data.get("chain_stats", {})
+            funded = cs.get("funded_txo_sum", 0) / 1e8
+            spent = cs.get("spent_txo_sum", 0) / 1e8
+            bal = funded - spent
+            txs = cs.get("tx_count", 0)
+            summary = [f"CHAIN    :: BITCOIN (BTC)", f"ADDRESS  :: {addr}", f"BALANCE  :: {bal:.8f} BTC", f"RECEIVED :: {funded:.8f} BTC", f"SPENT    :: {spent:.8f} BTC", f"TX COUNT :: {txs}", f"EXPLORER :: https://mempool.space{addr}"]
+        except Exception as e:
+            summary = [f"BTC LOOKUP ERROR :: {e}"]
+    for line in summary: console.print(f"[{WHITE}]{line}[/{WHITE}]")
+    log_entity(cn, "wallet", f"{addr} ({summary[2] if len(summary) >= 3 else ''})", "Blockchain Explorer")
+    write_dossier(out_dir, f"WALLET TRACE: {addr}", {"LEDGER TELEMETRY": summary})
+
+def darkweb_ssl_recon(target, out_dir, cn):
+    console.rule(f"[{CRIMSON}]OP-11   SSL TRANSPARENCY & DARKWEB :: {target}[/{CRIMSON}]")
+    q = urllib.parse.quote(target)
+    subs, onions = [], []
+    try:
+        raw = http_get("https://crt." + f"sh/?q=%25.{q}&output=json", timeout=18)
+        entries = json.loads(raw)
+        subs = sorted({e.get("name_value", "").split("\n")[0].strip() for e in entries if e.get("name_value")})[:40]
+        console.print(f"[{WHITE}][+] CRT.SH SSL SUBDOMAINS ({len(subs)}):[/{WHITE}]")
+        for s in subs[:15]:
+            console.print(f"  [{CRIMSON}]→[/{CRIMSON}] {s}")
+            log_entity(cn, "domain", s, "crt.sh")
+    except Exception as e:
+        console.print(f"[{STEEL}][-] CRT.SH QUERY SKIPPED :: {e}[/{STEEL}]")
+
+    try:
+        html = http_get("https://ahmia." + f"fi/search/?q={q}", timeout=18)
+        onions = sorted(set(re.findall(r"[a-z2-7]{16,56}\.onion", html)))[:25]
+        console.print(f"\n[{WHITE}][+] AHMIA ONION MENTIONS ({len(onions)}):[/{WHITE}]")
+        for o in onions[:15]:
+            console.print(f"  [{ALERT}]▲[/{ALERT}] http://{o}")
+            log_entity(cn, "onion", o, "Ahmia")
+    except Exception as e:
+        console.print(f"[{STEEL}][-] AHMIA QUERY SKIPPED :: {e}[/{STEEL}]")
+
+    write_dossier(out_dir, f"SSL & DARKWEB: {target}", {"CRT.SH SUBDOMAINS": subs, "AHMIA ONION HITS": [f"http://{o}" for o in onions]})
+
+def telegram_visual_pivot(query, out_dir, cn):
+    console.rule(f"[{CRIMSON}]OP-12   TELEGRAM & VISUAL PIVOTS :: {query}[/{CRIMSON}]")
+    clean = query.lstrip("@").strip()
+    q = urllib.parse.quote(clean)
+    tg_links = [
+        "https://t." + f"me/{clean}",
+        "https://tgstat." + f"com/search?q={q}",
+        "https://www." + f"https://google.com{q}%22",
+    ]
+    vis_links = [
+        "https://yandex." + f"com/images/search?rpt=imageview&url={q}" if query.startswith("http") else "https://yandex.com",
+        "https://lens." + f"https://google.com{q}" if query.startswith("http") else "https://google.com",
+        "https://tineye." + f"com/search?url={q}" if query.startswith("http") else "https://tineye.com",
+    ]
+    console.print(f"[{WHITE}]TELEGRAM PIVOTS:[/{WHITE}]")
+    for l in tg_links: console.print(f"  [{CRIMSON}]→[/{CRIMSON}] {l}")
+    console.print(f"\n[{WHITE}]REVERSE IMAGE & VISUAL PIVOTS:[/{WHITE}]")
+    for l in vis_links: console.print(f"  [{CRIMSON}]→[/{CRIMSON}] {l}")
+    log_entity(cn, "pivot", clean, "TG/Visual")
+    write_dossier(out_dir, f"TG & VISUAL PIVOT: {clean}", {"TELEGRAM": tg_links, "VISUAL SEARCH": vis_links})
+def aviation_geoint(query, out_dir, cn):
+    console.rule(f"[{CRIMSON}]OP-13   AVIATION & MARITIME GEOINT :: {query}[/{CRIMSON}]")
+    q_clean = query.strip().upper()
+    q_enc = urllib.parse.quote(q_clean)
+    telemetry = []
+    # Check if query is a 6-char hex ICAO24 transponder ID
+    if re.fullmatch(r"[0-9A-F]{6}", q_clean):
+        try:
+            url = "https://opensky-network.org" + f"/api/states/all?icao24={q_clean.lower()}"
+            data = json.loads(http_get(url, timeout=15))
+            states = data.get("states") or []
+            if states:
+                s = states[0]
+                callsign = (s[1] or "N/A").strip()
+                country = s[2] or "Unknown"
+                lon, lat, alt = s[5], s[6], s[7]
+                vel = round((s[9] or 0) * 3.6, 1)
+                hdg = s[10]
+                telemetry = [
+                    f"ICAO24   :: {q_clean}",
+                    f"CALLSIGN :: {callsign}",
+                    f"COUNTRY  :: {country}",
+                    f"COORDS   :: {lat}, {lon}",
+                    f"ALTITUDE :: {alt} m",
+                    f"SPEED    :: {vel} km/h (HDG {hdg}°)",
+                ]
+                if lat and lon:
+                    log_entity(cn, "gps", f"{lat}, {lon} (ICAO:{q_clean} {callsign})", "OpenSky ADS-B")
+            else:
+                telemetry = [f"ICAO24   :: {q_clean} (NO ACTIVE ADS-B BROADCAST IN LAST 15s)"]
+        except Exception as e:
+            telemetry = [f"OPENSKY LOOKUP SKIPPED :: {e}"]
+    else:
+        telemetry = [f"IDENTIFIER :: {q_clean} (TAIL / FLIGHT / MMSI)"]
+
+    pivots = [
+        "https://adsbexchange.com" + f"/?icao={q_clean.lower()}" if re.fullmatch(r"[0-9A-F]{6}", q_clean) else "https://adsbexchange.com",
+        "https://flightaware.com" + f"/live/flight/{q_enc}",
+        "https://flightradar24.com" + f"/{q_enc}",
+        "https://marinetraffic.com" + f"/en/ais/home/centerx:0/centery:0/zoom:2",
+    ]
+    for line in telemetry:
+        console.print(f"[{WHITE}]{line}[/{WHITE}]")
+    console.print(f"\n[{WHITE}]GEOINT TRACKING PIVOTS:[/{WHITE}]")
+    for p in pivots:
+        console.print(f"  [{CRIMSON}]→[/{CRIMSON}] {p}")
+    log_entity(cn, "geoint", q_clean, "Aviation/Maritime")
+    write_dossier(out_dir, f"GEOINT TELEMETRY: {q_clean}", {"LIVE TELEMETRY": telemetry, "TRACKING PORTALS": pivots})
+
+def origin_and_headers(out_dir, cn):
+    mode = Prompt.ask(f"[{WHITE}]SELECT MODE [1: ORIGIN-IP UNMASKER | 2: EMAIL HEADER FORENSICS][/{WHITE}]", choices=["1", "2"], default="1")
+    if mode == "1":
+        dom = Prompt.ask(f"[{WHITE}]TARGET DOMAIN[/{WHITE}]").strip().lower()
+        console.rule(f"[{CRIMSON}]OP-14A   ORIGIN-IP UNMASKER :: {dom}[/{CRIMSON}]")
+        findings = []
+        # 1. Query DNS-over-HTTPS (Google) for A, MX, and TXT/SPF records
+        for rtype in ["A", "MX", "TXT"]:
+            try:
+                dns_url = "https://dns.google" + f"/resolve?name={urllib.parse.quote(dom)}&type={rtype}"
+                ans = json.loads(http_get(dns_url, timeout=12)).get("Answer") or []
+                for a in ans:
+                    val = a.get("data", "").strip('"')
+                    findings.append(f"[{rtype}] {val}")
+                    # Extract explicit IPv4 ranges/hosts from SPF records
+                    if rtype == "TXT" and "spf" in val.lower():
+                        for ip_hit in re.findall(r"ip4:([0-9./]+)", val):
+                            findings.append(f"[SPF-ORIGIN-IP] {ip_hit}")
+                            log_entity(cn, "ip", f"{ip_hit} (SPF:{dom})", "DNS-SPF")
+            except Exception as e:
+                findings.append(f"[{rtype}] QUERY ERROR :: {e}")
+
+        # 2. Check common unproxied direct subdomains
+        for sub in ["mail", "direct", "origin", "ftp", "cpanel", "webmail", "dev", "staging"]:
+            fqdn = f"{sub}.{dom}"
+            try:
+                sub_url = "https://dns.google" + f"/resolve?name={urllib.parse.quote(fqdn)}&type=A"
+                ans = json.loads(http_get(sub_url, timeout=8)).get("Answer") or []
+                for a in ans:
+                    ip_val = a.get("data", "")
+                    if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip_val):
+                        findings.append(f"[SUBDOMAIN-IP] {fqdn} -> {ip_val}")
+                        log_entity(cn, "ip", f"{ip_val} ({fqdn})", "Origin-Probe")
+            except Exception:
+                pass
+
+        for item in findings:
+            console.print(f"[{WHITE}]{item}[/{WHITE}]")
+        log_entity(cn, "domain", dom, "Origin-Unmasker")
+        write_dossier(out_dir, f"ORIGIN-IP UNMASKER: {dom}", {"DNS & ORIGIN CANDIDATES": findings})
+    else:
+        console.rule(f"[{CRIMSON}]OP-14B   EMAIL HEADER FORENSICS[/{CRIMSON}]")
+        console.print(f"[{STEEL}]ENTER PATH TO .EML/.TXT FILE OR PASTE HEADERS (TYPE 'END' OR CTRL+C TO ANALYZE/ABORT):[/{STEEL}]")
+        raw_lines = []
+        try:
+            while True:
+                ln = sys.stdin.readline()
+                if not ln or ln.strip().upper() in ("END", "DONE"):
+                    break
+                if not raw_lines and os.path.exists(os.path.expanduser(ln.strip("'\" "))):
+                    raw_lines = open(os.path.expanduser(ln.strip("'\" ")), encoding="utf-8", errors="replace").read().splitlines()
+                    break
+                raw_lines.append(ln.rstrip("\n"))
+        except KeyboardInterrupt:
+            console.print(f"\n[{ALERT}][!] INPUT ABORTED.[/{ALERT}]")
+            return
+        if not raw_lines:
+            return
+        raw = "\n".join(raw_lines)
+        # Unfold multi-line headers
+        unfolded = re.sub(r"\r?\n[ \t]+", " ", raw)
+        ips = list(dict.fromkeys(re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", unfolded)))
+        public_ips = [i for i in ips if not i.startswith(("10.", "127.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.30.", "172.31."))]
+        hops = [l.strip() for l in unfolded.splitlines() if l.lower().startswith("received:")]
+        auth = [l.strip() for l in unfolded.splitlines() if l.lower().startswith(("authentication-results:", "received-spf:", "x-originating-ip:", "x-mailer:", "user-agent:", "message-id:"))]
+
+        summary = [f"PUBLIC IP HOPS ({len(public_ips)}): {', '.join(public_ips) or 'NONE'}"] + auth + [f"HOP {i+1}: {h[:140]}" for i, h in enumerate(reversed(hops))]
+        for s in summary:
+            console.print(f"[{WHITE}]{s}[/{WHITE}]")
+        for pip in public_ips:
+            log_entity(cn, "ip", f"{pip} (Email Header)", "Header-Forensics")
+        write_dossier(out_dir, "EMAIL HEADER FORENSICS", {"EXTRACTED TELEMETRY": summary})
+
+def github_life_profiler(user, out_dir, cn):
+    console.rule(f"[{CRIMSON}]OP-15   PATTERN-OF-LIFE & GITHUB LEAKS :: {user}[/{CRIMSON}]")
+    u_enc = urllib.parse.quote(user.strip())
+    emails, names, hours, repos = set(), set(), [], set()
+    try:
+        prof = json.loads(http_get("https://github.com" + f"/users/{u_enc}", timeout=12))
+        if prof.get("email"):
+            emails.add(prof["email"])
+        if prof.get("name"):
+            names.add(prof["name"])
+        bio_info = [
+            f"NAME     :: {prof.get('name') or 'N/A'}",
+            f"BIO      :: {prof.get('bio') or 'N/A'}",
+            f"LOCATION :: {prof.get('location') or 'N/A'}",
+            f"COMPANY  :: {prof.get('company') or 'N/A'}",
+            f"REPOS    :: {prof.get('public_repos', 0)} | FOLLOWERS :: {prof.get('followers', 0)}",
+        ]
+        for line in bio_info:
+            console.print(f"[{WHITE}]{line}[/{WHITE}]")
+    except Exception as e:
+        console.print(f"[{STEEL}][-] PROFILE QUERY SKIPPED :: {e}[/{STEEL}]")
+
+    try:
+        events = json.loads(http_get("https://github.com" + f"/users/{u_enc}/events/public?per_page=100", timeout=15))
+        if isinstance(events, list):
+            for ev in events:
+                ts = ev.get("created_at", "")
+                if len(ts) >= 13:
+                    hours.append(int(ts[11:13]))
+                repo_name = (ev.get("repo") or {}).get("name")
+                if repo_name:
+                    repos.add(repo_name)
+                for c in (ev.get("payload") or {}).get("commits") or []:
+                    au = c.get("author") or {}
+                    em = au.get("email", "")
+                    nm = au.get("name", "")
+                    if em and "https://github.com" not in em:
+                        emails.add(em)
+                    if nm:
+                        names.add(nm)
+    except Exception as e:
+        console.print(f"[{STEEL}][-] EVENTS QUERY SKIPPED :: {e}[/{STEEL}]")
+
+    # Estimate sleep window & local timezone from 24h UTC activity histogram
+    tz_est = "INSUFFICIENT TIMESTAMPS"
+    hist_line = ""
+    if len(hours) >= 5:
+        counts = [hours.count(h) for h in range(24)]
+        # Find quietest 6-hour consecutive window (assumed sleep ~01:00-07:00 local)
+        min_sum, quiet_start = 999999, 0
+        for start in range(24):
+            s = sum(counts[(start + k) % 24] for k in range(6))
+            if s < min_sum:
+                min_sum, quiet_start = s, start
+        # If quiet_start UTC corresponds to ~01:00 local time, offset = (1 - quiet_start)
+        offset = (1 - quiet_start)
+        if offset < -12:
+            offset += 24
+        elif offset > 14:
+            offset -= 24
+        sign = "+" if offset >= 0 else ""
+        tz_est = f"QUIET WINDOW {quiet_start:02d}:00-{(quiet_start+6)%24:02d}:00 UTC -> EST. UTC{sign}{offset}"
+        blocks = "▁▂▃▄▅▆▇█"
+        mx = max(counts) or 1
+        hist_line = "".join(blocks[min(7, int((c / mx) * 7))] for c in counts)
+
+    console.print(f"\n[{WHITE}]EXTRACTED COMMIT EMAILS :: {', '.join(sorted(emails)) or 'NONE'}[/{WHITE}]")
+    console.print(f"[{WHITE}]COMMIT AUTHOR NAMES    :: {', '.join(sorted(names)) or 'NONE'}[/{WHITE}]")
+    console.print(f"[{WHITE}]CHRONINT TIMEZONE EST  :: {tz_est}[/{WHITE}]")
+    if hist_line:
+        console.print(f"[{CRIMSON}]24H UTC ACTIVITY PULSE :: {hist_line} (00h -> 23h UTC)[/{CRIMSON}]")
+
+    for em in emails:
+        log_entity(cn, "email", f"{em} (GitHub:{user})", "GitHub-Commits")
+    for nm in names:
+        log_entity(cn, "person", f"{nm} (GitHub:{user})", "GitHub-Commits")
+    write_dossier(out_dir, f"GITHUB CHRONINT & LEAKS: {user}", {
+        "COMMIT EMAILS": sorted(emails),
+        "AUTHOR NAMES": sorted(names),
+        "TIMEZONE & SLEEP ESTIMATE": [tz_est, f"24H UTC PULSE: {hist_line}"],
+        "ACTIVE REPOS": sorted(repos),
+    })
+
+def ai_dossier_analyst():
+    import time
+    console.rule(f"[{CRIMSON}]OP-16   LOCAL OLLAMA AI ANALYST (PRE-FILTER + MAP-REDUCE)[/{CRIMSON}]")
+    base_api = "http://127.0.0.1" + ":11434"
+    def fetch_models():
+        raw = urllib.request.urlopen(base_api + "/api/tags", timeout=3).read().decode()
+        return [m["name"] for m in json.loads(raw).get("models", [])]
+
+    models = []
+    try:
+        models = fetch_models()
+    except Exception:
+        if shutil.which("ollama"):
+            console.print(f"[{WHITE}][*] STARTING LOCAL OLLAMA DAEMON...[/{WHITE}]")
+            subprocess.Popen(["ollama", "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for _ in range(12):
+                try:
+                    models = fetch_models()
+                    break
+                except Exception:
+                    time.sleep(0.5)
+
+    if not models:
+        console.print(f"[{CRIMSON}][!] OLLAMA OFFLINE OR NO MODELS FOUND ON 127.0.0.1:11434.[/{CRIMSON}]")
+        return
+
+    pref = ["jihaz-1b", "qwen2.5:1.5b", "qwen2.5:3b", "llama3.2:1b", "llama3.2:3b", "gemma3:4b"]
+    chosen_model = next((m for pr in pref for m in models if pr in m), models[0])
+    console.print(f"[{WHITE}][*] ACTIVE LOCAL MODEL :: {chosen_model}[/{WHITE}]")
+
+    cases = [d for d in sorted(os.listdir(BASE_OUT), reverse=True) if os.path.isdir(os.path.join(BASE_OUT, d))][:15]
+    if not cases:
+        console.print(f"[{STEEL}]NO CASES FOUND IN {BASE_OUT}[/{STEEL}]")
+        return
+    for i, d in enumerate(cases, 1):
+        console.print(f"[{CRIMSON}][{i:02d}][/{CRIMSON}] [{WHITE}]{d}[/{WHITE}]")
+    pick = Prompt.ask(f"[{WHITE}]SELECT CASE # TO SYNTHESIZE (DEFAULT 1)[/{WHITE}]", default="1").strip()
+    idx = int(pick) - 1 if pick.isdigit() and 1 <= int(pick) <= len(cases) else 0
+    cname = cases[idx]
+    cdir = os.path.join(BASE_OUT, cname)
+
+    fact_lines = []
+    with sqlite3.connect(DB_PATH) as c:
+        db_rows = c.execute("SELECT etype, val, src FROM entities WHERE case_name = ?", (cname,)).fetchall()
+    for et, val, src in db_rows:
+        fact_lines.append(f"- [{et.upper()}] {val} (source: {src})")
+
+    for fn in sorted(os.listdir(cdir)):
+        fp = os.path.join(cdir, fn)
+        if fn.endswith((".json", ".txt", "DOSSIER.html")) and os.path.isfile(fp):
+            try:
+                raw_txt = open(fp, encoding="utf-8", errors="replace").read()
+                clean_txt = re.sub(r"<[^>]+>", " ", raw_txt) if fn.endswith(".html") else raw_txt
+                compact = " ".join(clean_txt.split())[:2400]
+                if compact:
+                    fact_lines.append(f"- [FILE:{fn}] {compact}")
+            except Exception:
+                pass
+
+    if not fact_lines:
+        console.print(f"[{STEEL}]NO STRUCTURED DATA IN CASE {cname}.[/{STEEL}]")
+        return
+
+    joined = "\n".join(fact_lines)
+    chunks = [joined[i:i+1800] for i in range(0, min(len(joined), 7200), 1800)]
+
+    def ask_ollama(prompt_txt):
+        payload = json.dumps({
+            "model": chosen_model,
+            "prompt": prompt_txt,
+            "stream": False,
+            "options": {"temperature": 0.1, "repeat_penalty": 1.1, "num_ctx": 4096},
+        }).encode("utf-8")
+        req = urllib.request.Request(base_api + "/api/generate", data=payload, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            return json.loads(resp.read().decode()).get("response", "").strip()
+
+    console.print(f"[{ALERT}][*][/{ALERT}] RUNNING DETERMINISTIC PRE-FILTER ({len(chunks)} CHUNK(S)) -> {chosen_model}...")
+    mapped = []
+    for ci, ch_txt in enumerate(chunks, 1):
+        p_map = (
+            "You are JIHĀZ-1B, a fast, deterministic OSINT telemetry synthesizer. Extract ONLY verified facts, "
+            "identifiers, exposures, and links from the telemetry below into concise bullet points. Never speculate.\n\n"
+            f"TELEMETRY CHUNK {ci}:\n{ch_txt}"
+        )
+        mapped.append(ask_ollama(p_map))
+
+    if len(mapped) > 1:
+        p_red = (
+            "Synthesize these verified OSINT findings into a strict, factual 3-part brief: "
+            "1. KEY IDENTIFIERS, 2. EXPOSURE & RISKS, 3. RECOMMENDED NEXT PIVOTS. Never invent data.\n\n"
+            + "\n---\n".join(mapped)
+        )
+        final_brief = ask_ollama(p_red)
+    else:
+        final_brief = mapped[0]
+
+    console.print(Panel(final_brief, title=f"[{CRIMSON}]AI INTELLIGENCE BRIEF :: {cname}[/{CRIMSON}]", border_style="#a855f7"))
+    d_path = os.path.join(cdir, "DOSSIER.html")
+    brief_html = "<h2 style='color:#c084fc;margin-top:20px'>AI INTELLIGENCE ASSESSMENT (" + chosen_model + ")</h2><pre style='background:#0b0b0f;padding:16px;border-left:3px solid #a855f7;white-space:pre-wrap;color:#f5f5f5'>" + final_brief + "</pre>"
+    if os.path.exists(d_path):
+        existing = open(d_path, encoding="utf-8").read().replace("</body></html>", "")
+        open(d_path, "w", encoding="utf-8").write(existing + brief_html + "</body></html>")
+    else:
+        open(d_path, "w", encoding="utf-8").write("<html><body style='background:#040406;color:#f5f5f5;font-family:monospace;padding:28px'>" + brief_html + "</body></html>")
+    console.print(f"[{WHITE}][✓] BRIEF INJECTED INTO :: {d_path}[/{WHITE}]")
+
+def open_solar_graph():
+    init_db()
+    with sqlite3.connect(DB_PATH) as c:
+        rows = c.execute("SELECT ts, case_name, etype, val, src FROM entities ORDER BY id DESC LIMIT 400").fetchall()
+    if not rows:
+        console.print(f"[{STEEL}]NO ENTITIES LOGGED YET   RUN AN OPERATION FIRST.[/{STEEL}]")
+        return
+    nodes = [{"id": "CORE", "label": "JIHĀZ   CORE", "group": "sun", "r": 18, "meta": "CENTRAL INTELLIGENCE NEXUS   ACTIVE"}]
+    links, seen = [], {"CORE"}
+    for ts, cname, etype, val, src in rows:
+        if cname not in seen:
+            seen.add(cname)
+            nodes.append({"id": cname, "label": cname.upper(), "group": "case", "r": 10, "meta": f"OPERATION :: {cname.upper()} | {ts}"})
+            links.append({"source": "CORE", "target": cname, "type": "orbit"})
+        eid = f"{etype}:{val}"
+        if eid not in seen:
+            seen.add(eid)
+            nodes.append({"id": eid, "label": val[:34], "group": etype, "r": 5, "meta": f"[{etype.upper()}] {val}   SRC: {src.upper()}"})
+        links.append({"source": cname, "target": eid, "type": "moon"})
+    g_path = os.path.join(BASE_OUT, "GRAPH.html")
+    html = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>JIHĀZ   TACTICAL NEXUS</title>
+<style>html,body{margin:0;padding:0;background:#040406;color:#f2f2f2;font-family:monospace;overflow:hidden}#hud{position:fixed;top:18px;left:18px;background:rgba(8,8,11,0.94);border:1px solid #a855f7;border-left:4px solid #a855f7;padding:14px 18px;z-index:10;pointer-events:none}h1{margin:0 0 6px;font-size:14px;color:#a855f7;letter-spacing:2px}#info{font-size:12px;color:#f2f2f2;margin-top:8px;padding-top:8px;border-top:1px solid #3b0764}canvas{display:block;cursor:crosshair}</style></head><body>
+<div id="hud"><h1>JIHĀZ AL-ISTIKHBĀRĀT   TACTICAL NEXUS</h1><div style="font-size:10px;color:#888">■ CORE &nbsp; ◆ OPERATION &nbsp; ● ENTITY &nbsp; ▲ ALERT/ONION</div><div id="info">STANDBY   DRAG NODES • SCROLL ZOOM • HOVER LOCK</div></div><canvas id="c"></canvas>
+<script>const GRAPH=""" + json.dumps({"nodes": nodes, "links": links}) + """;const canvas=document.getElementById("c"),ctx=canvas.getContext("2d"),info=document.getElementById("info");let W=canvas.width=innerWidth,H=canvas.height=innerHeight,sweep=0;onresize=()=>{W=canvas.width=innerWidth;H=canvas.height=innerHeight};const nodes=GRAPH.nodes.map((n,i)=>{const a=i*2.39996,d=n.group==="sun"?0:(n.group==="case"?165+(i%4)*22:275+(i%6)*28);return{...n,x:W/2+Math.cos(a)*d,y:H/2+Math.sin(a)*d,vx:0,vy:0}});const nmap=Object.fromEntries(nodes.map(n=>[n.id,n]));const links=GRAPH.links.map(l=>({...l,s:nmap[l.source],t:nmap[l.target]})).filter(l=>l.s&&l.t);let cam={x:0,y:0,z:1},drag=null,pan=null,hover=null;function toW(sx,sy){return{x:(sx-W/2)/cam.z+W/2-cam.x,y:(sy-H/2)/cam.z+H/2-cam.y}}canvas.onmousedown=e=>{const p=toW(e.clientX,e.clientY);drag=nodes.find(n=>Math.hypot(n.x-p.x,n.y-p.y)<=n.r+8)||null;if(!drag)pan={x:e.clientX,y:e.clientY}};onmouseup=()=>{drag=null;pan=null};onmousemove=e=>{const p=toW(e.clientX,e.clientY);if(drag){drag.x=p.x;drag.y=p.y;drag.vx=drag.vy=0}else if(pan){cam.x+=(e.clientX-pan.x)/cam.z;cam.y+=(e.clientY-pan.y)/cam.z;pan={x:e.clientX,y:e.clientY}}hover=nodes.find(n=>Math.hypot(n.x-p.x,n.y-p.y)<=n.r+8)||null;info.textContent=hover?"LOCK :: "+hover.meta:"STANDBY   DRAG NODES • SCROLL ZOOM • HOVER LOCK";info.style.color=hover?"#a855f7":"#f2f2f2"};canvas.onwheel=e=>{e.preventDefault();cam.z=Math.max(0.25,Math.min(3.5,cam.z*(e.deltaY<0?1.1:0.9)))};function step(){sweep=(sweep+0.008)%(Math.PI*2);const sun=nmap["CORE"];if(sun&&drag!==sun){sun.x+=(W/2-sun.x)*0.12;sun.y+=(H/2-sun.y)*0.12}for(let i=0;i<nodes.length;i++)for(let j=i+1;j<nodes.length;j++){const a=nodes[i],b=nodes[j];let dx=b.x-a.x,dy=b.y-a.y,d=Math.hypot(dx,dy)||1;if(d<185){const f=(185-d)*0.016;dx/=d;dy/=d;if(a!==drag&&a!==sun){a.vx-=dx*f;a.vy-=dy*f}if(b!==drag&&b!==sun){b.vx+=dx*f;b.vy+=dy*f}}}for(const l of links){const tl=l.type==="orbit"?175:95;let dx=l.t.x-l.s.x,dy=l.t.y-l.s.y,d=Math.hypot(dx,dy)||1;const f=(d-tl)*0.025;dx/=d;dy/=d;if(l.s!==drag&&l.s!==sun){l.s.vx+=dx*f;l.s.vy+=dy*f}if(l.t!==drag&&l.t!==sun){l.t.vx-=dx*f;l.t.vy-=dy*f;l.t.vx+=-dy*0.05;l.t.vy+=dx*0.05}}for(const n of nodes){if(n===drag||n===sun)continue;n.vx*=0.85;n.vy*=0.85;n.x+=n.vx;n.y+=n.vy}}function draw(){step();ctx.fillStyle="#040406";ctx.fillRect(0,0,W,H);ctx.strokeStyle="rgba(168,85,247,0.04)";ctx.lineWidth=1;for(let gx=0;gx<W;gx+=60){ctx.beginPath();ctx.moveTo(gx,0);ctx.lineTo(gx,H);ctx.stroke()}for(let gy=0;gy<H;gy+=60){ctx.beginPath();ctx.moveTo(0,gy);ctx.lineTo(W,gy);ctx.stroke()}ctx.save();ctx.translate(W/2,H/2);ctx.scale(cam.z,cam.z);ctx.translate(-W/2+cam.x,-H/2+cam.y);[175,270,370].forEach((rad,idx)=>{ctx.beginPath();ctx.arc(W/2,H/2,rad,0,Math.PI*2);ctx.strokeStyle=idx===0?"rgba(168,85,247,0.25)":"rgba(168,85,247,0.1)";ctx.setLineDash(idx===1?[4,6]:[]);ctx.lineWidth=1;ctx.stroke();ctx.setLineDash([])});ctx.beginPath();ctx.moveTo(W/2,H/2);ctx.lineTo(W/2+Math.cos(sweep)*420,H/2+Math.sin(sweep)*420);ctx.strokeStyle="rgba(168,85,247,0.25)";ctx.lineWidth=1.5;ctx.stroke();const act=new Set();if(hover){act.add(hover.id);links.forEach(l=>{if(l.s===hover)act.add(l.t.id);if(l.t===hover)act.add(l.s.id)})}for(const l of links){const hi=!hover||(act.has(l.s.id)&&act.has(l.t.id));ctx.beginPath();ctx.moveTo(l.s.x,l.s.y);ctx.lineTo(l.t.x,l.t.y);ctx.strokeStyle=hi?(l.type==="orbit"?"rgba(168,85,247,0.6)":"rgba(242,242,242,0.28)"):"rgba(255,255,255,0.03)";ctx.lineWidth=hi?1.2:0.6;ctx.stroke()}for(const n of nodes){const hi=!hover||act.has(n.id),al=n.group==="breach"||n.group==="cve"||n.group==="onion",col=n.group==="sun"?"#a855f7":(n.group==="case"?"#581c87":(al?"#c084fc":"#ffffff"));ctx.save();ctx.translate(n.x,n.y);ctx.fillStyle=hi?col:"rgba(90,90,95,0.2)";if(hi){ctx.shadowColor="#a855f7";ctx.shadowBlur=n.group==="sun"?26:10}if(n.group==="sun"){ctx.rotate(Math.PI/4);ctx.fillRect(-10,-10,20,20);ctx.rotate(-Math.PI/4);ctx.strokeStyle="#a855f7";ctx.lineWidth=1.5;ctx.strokeRect(-18,-18,36,36)}else if(n.group==="case"){ctx.rotate(Math.PI/4);ctx.fillRect(-6,-6,12,12)}else if(al){ctx.beginPath();ctx.moveTo(0,-7);ctx.lineTo(6,5);ctx.lineTo(-6,5);ctx.closePath();ctx.fill()}else{ctx.beginPath();ctx.arc(0,0,3.5,0,Math.PI*2);ctx.fill()}ctx.shadowBlur=0;if(hover===n){ctx.strokeStyle="#a855f7";ctx.lineWidth=1.2;ctx.strokeRect(-12,-12,24,24)}ctx.restore();if(hi||cam.z>1.2){ctx.fillStyle=hi?(n.group==="sun"?"#a855f7":"#ffffff"):"rgba(150,150,150,0.2)";ctx.font=(n.group==="sun"?"bold 11px":"10px")+" monospace";ctx.fillText(n.label,n.x+n.r+7,n.y+3)}}ctx.restore();requestAnimationFrame(draw)}draw();</script></body></html>"""
+    open(g_path, "w", encoding="utf-8").write(html)
+    webbrowser.open("file://" + g_path)
+    console.print(f"[{WHITE}][✓] TACTICAL NEXUS LAUNCHED :: {g_path}[/{WHITE}]")
+
+def menu_choice():
+    global _resized
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    tick, paused = 0, False
+    valid = set("123456789wWdDpPaAhHlLzZfFgGsStTcC0")
+    try:
+        tty.setcbreak(fd)
+        with Live(console=console, refresh_per_second=12, transient=True, screen=False) as live:
+            while True:
+                if _resized:
+                    _resized = False
+                    console.clear()
+                if not paused:
+                    g = Table.grid(expand=True)
+                    g.add_row(build_header(tick, paused))
+                    g.add_row(build_menu())
+                    live.update(g)
+                rl, _, _ = select.select([sys.stdin], [], [], 0.08)
+                if rl:
+                    ch = sys.stdin.read(1)
+                    if ch == " ":
+                        paused = not paused
+                        g = Table.grid(expand=True)
+                        g.add_row(build_header(tick, paused))
+                        g.add_row(build_menu())
+                        live.update(g)
+                    elif ch in valid:
+                        return ch.lower()
+                if not paused:
+                    tick += 1
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+def run_cmd(cmd, title):
+    console.rule(f"[{CRIMSON}]{title}[/{CRIMSON}]")
+    if TOR_ENABLED and shutil.which("proxychains4"):
+        cmd = ["proxychains4", "-q"] + cmd
+    try:
+        subprocess.run(cmd)
+    except KeyboardInterrupt:
+        console.print(f"\n[{ALERT}][!] OPERATION INTERRUPTED.[/{ALERT}]")
+
+def check_breaches(email, out_dir, cn):
+    try:
+        api_url = "https://xposedornot.com" + "/v1/check-email/" + urllib.parse.quote(email)
+        data = json.loads(http_get(api_url))
+        breaches = data.get("breaches", [[]])[0]
+        open(os.path.join(out_dir, "breaches.json"), "w").write(json.dumps(data, indent=2))
+        if breaches:
+            console.print(f"[{CRIMSON}][!] EXPOSED IN {len(breaches)} BREACHES :: {', '.join(breaches)}[/{CRIMSON}]")
+            for b in breaches:
+                log_entity(cn, "breach", f"{email} -> {b}", "XposedOrNot")
+            return breaches
+        console.print(f"[{WHITE}][+] ZERO BREACH RECORDS FOUND.[/{WHITE}]")
+    except Exception as e:
+        console.print(f"[{STEEL}][-] BREACH QUERY SKIPPED :: {e}[/{STEEL}]")
+    return []
+
+def main():
+    init_db()
+    while True:
+        console.clear()
+        ch = menu_choice()
+        if ch == "0":
+            console.clear()
+            break
+        if ch == "t":
+            toggle_tor()
+            continue
+        st = datetime.now().strftime("%Y%m%d_%H%M%S")
+        console.print()
+        if ch == "f":
+            launch_spiderfoot()
+        elif ch == "g":
+            open_solar_graph()
+        elif ch == "s":
+            q = Prompt.ask(f"[{WHITE}]QUERY INTEL-DB (ENTER FOR LATEST 25)[/{WHITE}]", default="").strip()
+            with sqlite3.connect(DB_PATH) as c:
+                rows = c.execute("SELECT ts, etype, val, src, case_name FROM entities WHERE val LIKE ? ORDER BY id DESC LIMIT 25", (f"%{q}%",)).fetchall()
+            t = Table(box=SQUARE, border_style="#a855f7", expand=True)
+            for col in ["TIMESTAMP", "TYPE", "ENTITY", "SOURCE", "OPERATION"]:
+                t.add_column(col)
+            for r in rows:
+                t.add_row(*r)
+            console.print(t)
+        elif ch == "c":
+            cases = [d for d in sorted(os.listdir(BASE_OUT), reverse=True) if os.path.isdir(os.path.join(BASE_OUT, d))][:20]
+            if not cases:
+                console.print(f"[{STEEL}]NO SAVED CASES IN {BASE_OUT}[/{STEEL}]")
+            else:
+                for i, d in enumerate(cases, 1):
+                    console.print(f"[{CRIMSON}][{i:02d}][/{CRIMSON}] [{WHITE}]{d}[/{WHITE}]")
+                p = Prompt.ask(f"[{WHITE}]ENTER # TO OPEN | d# TO DELETE (e.g. d1) | 'WIPE' TO PURGE ALL[/{WHITE}]", default="").strip()
+                if p.upper() == "WIPE":
+                    for d in cases:
+                        shutil.rmtree(os.path.join(BASE_OUT, d), ignore_errors=True)
+                    with sqlite3.connect(DB_PATH) as c:
+                        c.execute("DELETE FROM entities")
+                    console.print(f"[{CRIMSON}][✓] ALL CASES & INTEL-DB RECORDS PURGED.[/{CRIMSON}]")
+                elif p.lower().startswith("d") and p[1:].strip().isdigit() and int(p[1:].strip()) in range(1, len(cases) + 1):
+                    target_case = cases[int(p[1:].strip()) - 1]
+                    shutil.rmtree(os.path.join(BASE_OUT, target_case), ignore_errors=True)
+                    with sqlite3.connect(DB_PATH) as c:
+                        c.execute("DELETE FROM entities WHERE case_name = ?", (target_case,))
+                    console.print(f"[{CRIMSON}][✓] DELETED CASE & DB ENTRIES :: {target_case}[/{CRIMSON}]")
+                elif p.isdigit() and int(p) in range(1, len(cases) + 1):
+                    td = os.path.join(BASE_OUT, cases[int(p) - 1])
+                    hs = [f for f in os.listdir(td) if f.endswith(".html")]
+                    if hs:
+                        webbrowser.open("file://" + os.path.join(td, "DOSSIER.html" if "DOSSIER.html" in hs else hs[0]))
+        elif ch == "1":
+            u = Prompt.ask(f"[{WHITE}]TARGET USERNAME[/{WHITE}]").strip()
+            cn = f"user_{u}_{st}"
+            o = os.path.join(BASE_OUT, cn)
+            os.makedirs(o, exist_ok=True)
+            log_entity(cn, "username", u, "Target")
+            run_cmd(["maigret", u, "--html", "--folderoutput", o], f"OP-01   MAIGRET   {u}")
+        elif ch == "2":
+            e = Prompt.ask(f"[{WHITE}]TARGET EMAIL[/{WHITE}]").strip()
+            cn = f"email_{e}_{st}"
+            o = os.path.join(BASE_OUT, cn)
+            os.makedirs(o, exist_ok=True)
+            log_entity(cn, "email", e, "Target")
+            br = check_breaches(e, o, cn)
+            run_cmd(["holehe", e, "--only-used"], f"OP-02   HOLEHE   {e}")
+            write_dossier(o, f"EMAIL INTEL: {e}", {"TARGET": [e], "BREACHES": br})
+        elif ch == "3":
+            d = Prompt.ask(f"[{WHITE}]TARGET DOMAIN[/{WHITE}]").strip()
+            pr = Prompt.ask(f"[{WHITE}]BBOT PRESET[/{WHITE}]", choices=["subdomain-enum", "kitchen-sink"], default="subdomain-enum")
+            cn = f"domain_{d}_{st}"
+            o = os.path.join(BASE_OUT, cn)
+            log_entity(cn, "domain", d, "Target")
+            run_cmd(["bbot", "-t", d, "-p", pr, "-o", o], f"OP-03   BBOT   {d}")
+        elif ch == "4":
+            e = Prompt.ask(f"[{WHITE}]TARGET EMAIL[/{WHITE}]").strip()
+            u = Prompt.ask(f"[{WHITE}]TARGET USERNAME[/{WHITE}]", default=e.split("@")[0]).strip()
+            cn = f"pivot_{u}_{st}"
+            o = os.path.join(BASE_OUT, cn)
+            os.makedirs(o, exist_ok=True)
+            log_entity(cn, "email", e, "Target")
+            log_entity(cn, "username", u, "Target")
+            br = check_breaches(e, o, cn)
+            run_cmd(["holehe", e, "--only-used"], f"OP-04 [1/2]   HOLEHE   {e}")
+            run_cmd(["maigret", u, "--html", "--folderoutput", o], f"OP-04 [2/2]   MAIGRET   {u}")
+            write_dossier(o, f"FULL PIVOT: {e} / {u}", {"TARGETS": [e, u], "BREACHES": br})
+        elif ch == "5":
+            num = Prompt.ask(f"[{WHITE}]TARGET PHONE (+COUNTRYCODE)[/{WHITE}]").strip()
+            cn = f"phone_{num.lstrip('+')}_{st}"
+            o = os.path.join(BASE_OUT, cn)
+            os.makedirs(o, exist_ok=True)
+            import phonenumbers
+            from phonenumbers import geocoder, carrier, timezone
+            p = phonenumbers.parse(num, None)
+            e164 = phonenumbers.format_number(p, phonenumbers.PhoneNumberFormat.E164)
+            info = [
+                f"E.164    :: {e164}",
+                f"REGION   :: {geocoder.description_for_number(p, 'en')}",
+                f"CARRIER  :: {carrier.name_for_number(p, 'en')}",
+                f"TIMEZONE :: {timezone.time_zones_for_number(p)}",
+            ]
+            for line in info:
+                console.print(f"[{WHITE}]{line}[/{WHITE}]")
+            log_entity(cn, "phone", e164, "phonenumbers")
+            write_dossier(o, f"PHONE INTEL: {e164}", {"TELEMETRY": info})
+        elif ch == "6":
+            ip = Prompt.ask(f"[{WHITE}]TARGET IPV4[/{WHITE}]").strip()
+            cn = f"ip_{ip}_{st}"
+            o = os.path.join(BASE_OUT, cn)
+            os.makedirs(o, exist_ok=True)
+            sh = json.loads(http_get("https://internetdb." + f"shodan.io/{ip}", timeout=12))
+            geo = json.loads(http_get("http://ip-api.com" + f"/json/{ip}", timeout=12))
+            res = [
+                f"LOCATION :: {geo.get('city')}, {geo.get('country')}",
+                f"ISP/ASN  :: {geo.get('isp')}",
+                f"PORTS    :: {sh.get('ports')}",
+                f"CVES     :: {sh.get('vulns')}",
+            ]
+            for line in res:
+                console.print(f"[{WHITE}]{line}[/{WHITE}]")
+            log_entity(cn, "ip", ip, "Shodan/Geo")
+            write_dossier(o, f"IP RECON: {ip}", {"INFRASTRUCTURE": res})
+        elif ch == "7":
+            fp = os.path.expanduser(Prompt.ask(f"[{WHITE}]TARGET FILE PATH[/{WHITE}]").strip("'\" "))
+            cn = f"exif_{st}"
+            o = os.path.join(BASE_OUT, cn)
+            os.makedirs(o, exist_ok=True)
+            out_j = subprocess.check_output(["exiftool", "-j", fp], text=True)
+            data = json.loads(out_j)[0]
+            items = [f"{k} :: {v}" for k, v in data.items() if k not in ("SourceFile", "Directory")]
+            for it in items[:25]:
+                console.print(f"[{WHITE}]{it}[/{WHITE}]")
+            write_dossier(o, f"FILE FORENSICS: {os.path.basename(fp)}", {"METADATA": items})
+        elif ch == "8":
+            dom = Prompt.ask(f"[{WHITE}]TARGET DOMAIN[/{WHITE}]").strip()
+            cn = f"wayback_{dom}_{st}"
+            o = os.path.join(BASE_OUT, cn)
+            os.makedirs(o, exist_ok=True)
+            wb_url = "https://web." + f"archive.org/cdx/search/cdx?url=*.{urllib.parse.quote(dom)}/*&output=json&fl=original&collapse=urlkey&limit=100"
+            rows = json.loads(http_get(wb_url, timeout=15))
+            urls = [r[0] for r in rows[1:]] if len(rows) >= 2 else []
+            for u in urls[:20]:
+                console.print(f"[{CRIMSON}]→[/{CRIMSON}] {u}")
+                log_entity(cn, "url", u, "Wayback")
+            write_dossier(o, f"WAYBACK ARCHIVE: {dom}", {"ARCHIVED ENDPOINTS": urls})
+        elif ch == "9":
+            run_ig_detective()
+        elif ch == "w":
+            addr = Prompt.ask(f"[{WHITE}]CRYPTO WALLET (BTC OR 0x ETH)[/{WHITE}]").strip()
+            cn = f"wallet_{addr[:12]}_{st}"
+            o = os.path.join(BASE_OUT, cn)
+            os.makedirs(o, exist_ok=True)
+            crypto_intel(addr, o, cn)
+        elif ch == "d":
+            tgt = Prompt.ask(f"[{WHITE}]DOMAIN OR KEYWORD FOR SSL/DARKWEB[/{WHITE}]").strip()
+            cn = f"darkssl_{tgt}_{st}"
+            o = os.path.join(BASE_OUT, cn)
+            os.makedirs(o, exist_ok=True)
+            darkweb_ssl_recon(tgt, o, cn)
+        elif ch == "a":
+            gq = Prompt.ask(f"[{WHITE}]AIRCRAFT ICAO24 HEX, TAIL #, OR VESSEL MMSI[/{WHITE}]").strip()
+            cn = f"geoint_{gq}_{st}"
+            o = os.path.join(BASE_OUT, cn)
+            os.makedirs(o, exist_ok=True)
+            aviation_geoint(gq, o, cn)
+        elif ch == "h":
+            cn = f"origin_hdr_{st}"
+            o = os.path.join(BASE_OUT, cn)
+            os.makedirs(o, exist_ok=True)
+            origin_and_headers(o, cn)
+        elif ch == "l":
+            gh_u = Prompt.ask(f"[{WHITE}]GITHUB USERNAME FOR CHRONINT & COMMIT LEAKS[/{WHITE}]").strip()
+            cn = f"chronint_{gh_u}_{st}"
+            o = os.path.join(BASE_OUT, cn)
+            os.makedirs(o, exist_ok=True)
+            github_life_profiler(gh_u, o, cn)
+        elif ch == "z":
+            ai_dossier_analyst()
+        elif ch == "p":
+            q_in = Prompt.ask(f"[{WHITE}]TELEGRAM HANDLE OR IMAGE URL[/{WHITE}]").strip()
+            cn = f"pivot_tg_{st}"
+            o = os.path.join(BASE_OUT, cn)
+            os.makedirs(o, exist_ok=True)
+            telegram_visual_pivot(q_in, o, cn)
+        Prompt.ask(f"\n[{STEEL}]PRESS ENTER TO RETURN TO COMMAND HUD...[/{STEEL}]")
+
+if __name__ == "__main__":
+    main()

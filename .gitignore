@@ -1,0 +1,9 @@
+osint_cases/
+*.db
+*.sqlite
+*.gguf
+*.bin
+*.eml
+.venv/
+__pycache__/
+.DS_Store
