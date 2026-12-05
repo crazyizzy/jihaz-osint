@@ -28,7 +28,7 @@ A self-contained, zero-subscription OSINT workstation built in Python with a liv
 
 ## Quick Install
 ```bash
-git clone https://https://github.comcrazyizzy/jihaz-osint.git
+git clone https://github.com/jihaz-osint.git
 
 cd jihaz-osint
 ./install.sh
@@ -40,6 +40,6 @@ This project queries publicly accessible open-source intelligence endpoints and 
 ## Credits & Upstream Engines
 JIHĀZ-OSINT orchestrates and correlates data from the following open-source projects and public intelligence APIs:
 
-* **CLI & Framework Engines:** [Maigret](https://github.com/soxoj/maigret), [Holehe](https://github.com/megadose/holehe), [BBOT](https://github.com/blacklanternsecurity/bbot), [SpiderFoot](https://github.com/smicallef/spiderfoot), `IG-detective`, [ExifTool](https://exiftool.org/), [Rich](https://github.com/Textualize/rich), and [phonenumbers](https://github.com/daviddrysdale/python-phonenumbers).
-* **Public Telemetry & APIs:** [XposedOrNot](https://xposedornot.com/), [Shodan InternetDB](https://internetdb.shodan.io/), [Wayback Machine CDX](https://web.archive.org/), [crt.sh](https://crt.sh/), [Ahmia](https://ahmia.fi/), [mempool.space](https://mempool.space/), [BlockCypher](https://www.blockcypher.com/), [OpenSky Network](https://opensky-network.org/), [Google DNS-over-HTTPS](https://dns.google/), and the [GitHub Public API](https://api.github.com/).
-* **Local AI & Fine-Tuning Stack:** [Meta Llama 3.2 (1B)](https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct), [Unsloth](https://github.com/unslothai/unsloth), and [Ollama](https://ollama.com/).
+* **CLI & Framework Engines:** [Maigret](https://https://github.com/soxoj/maigret), [Holehe](https://https://github.com/megadose/holehe), [BBOT](https://https://github.com/blacklanternsecurity/bbot), [SpiderFoot](https://https://github.com/smicallef/spiderfoot), `IG-detective`, [ExifTool](https://exiftool.org/), [Rich](https://https://github.com/Textualize/rich), and [phonenumbers](https://https://github.com/daviddrysdale/python-phonenumbers).
+* **Public Telemetry & APIs:** [XposedOrNot](https://xposedornot.com/), [Shodan InternetDB](https://internetdb.shodan.io/), [Wayback Machine CDX](https://web.archive.org/), [crt.sh](https://crt.sh/), [Ahmia](https://ahmia.fi/), [mempool.space](https://mempool.space/), [BlockCypher](https://www.blockcypher.com/), [OpenSky Network](https://opensky-network.org/), [Google DNS-over-HTTPS](https://dns.google/), and the [GitHub Public API](https://api.https://github.com/).
+* **Local AI & Fine-Tuning Stack:** [Meta Llama 3.2 (1B)](https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct), [Unsloth](https://https://github.com/unslothai/unsloth), and [Ollama](https://ollama.com/).
