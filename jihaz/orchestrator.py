@@ -1,0 +1,690 @@
+"""High-level orchestration: scope gate → case → module → persist → report → AI.
+
+The :class:`Orchestrator` is the single entry point shared by the CLI and the
+TUI. It owns the DB, case manager and HTTP client, never lets a module failure
+crash the application, and keeps authorization decisions explicit.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from . import external
+from .case import Case, CaseManager
+from .config import DEFAULT_BASE_DIR, Config
+from .db import IntelDB
+from .net import HttpClient, TorUnavailable
+from .scope import ScopeNotConfirmed, require_scope
+from .util import PathSafetyError, utc_iso
+
+INTERACTIVE_KINDS = {"tui", "interactive"}
+
+
+def _effective_db_path(config: Config) -> Path:
+    """Resolve the intel DB path, keeping it inside base_dir for base_dir-only overrides.
+
+    ``Config.__post_init__`` fixes ``db_path`` from the default base dir before environment/TOML
+    overrides are applied, so overriding only ``base_dir`` (``JIHAZ_BASE_DIR`` or config.toml)
+    can leave ``db_path`` pointing at ``~/osint_cases/intel.db``. When that default is still in
+    place while ``base_dir`` differs, prefer ``base_dir/intel.db``. An explicitly configured
+    non-default ``db_path`` is always honoured.
+    """
+    base_dir = Path(config.base_dir)
+    default_base = Path(DEFAULT_BASE_DIR)
+    if config.db_path is None:
+        return base_dir / "intel.db"
+    db_path = Path(config.db_path)
+    if db_path == default_base / "intel.db" and base_dir != default_base:
+        return base_dir / "intel.db"
+    return db_path
+
+
+class OrchestratorError(RuntimeError):
+    """Raised for orchestration/environment failures outside module runs."""
+
+
+class Orchestrator:
+    """Coordinates OSINT modules, external engines, persistence and reports."""
+
+    def __init__(
+        self,
+        config: Config,
+        *,
+        http: Any = None,
+        db: IntelDB | None = None,
+        manager: CaseManager | None = None,
+        console: Any = None,
+    ) -> None:
+        self.config = config
+        self.console = console
+        self.http = http if http is not None else HttpClient(config)
+        self.db = db if db is not None else IntelDB(_effective_db_path(config))
+        self.manager = manager if manager is not None else CaseManager(config, self.db)
+        self._closed = False
+
+    # -- module resolution ------------------------------------------------------
+    def _resolve_module(self, module_key: str) -> Any:
+        """Resolve a module from the auto-discovered registry."""
+        from .modules import discover_modules, discovery_errors
+
+        modules = discover_modules()
+        key = str(module_key or "").strip()
+        module = modules.get(key)
+        if module is None:
+            module = modules.get(key.lower())
+        if module is None:
+            available = ", ".join(sorted(modules)) or "none"
+            errors = discovery_errors()
+            extra = f"; discovery errors: {'; '.join(errors)}" if errors else ""
+            raise ValueError(f"unknown module {module_key!r}; available: {available}{extra}")
+        return module
+
+    # -- scope / Tor helpers ----------------------------------------------------
+    def _gate(
+        self,
+        module_key: str,
+        target: str,
+        *,
+        authorized: bool,
+        assume_yes: bool,
+        interaction: str,
+    ) -> bool:
+        """Enforce the authorization gate (raises ScopeNotConfirmed on refusal).
+
+        Returns True when the operator/caller confirmed authorization for this
+        run (including an accepted interactive prompt), False when only the
+        configuration's scope requirement was disabled.
+        """
+        if authorized or assume_yes:
+            return True
+        if not self.config.require_scope_confirmation:
+            return False
+        if interaction in INTERACTIVE_KINDS:
+            require_scope(target, module=module_key, console=self.console, assume_yes=False, require=True)
+            return True
+        if interaction == "cli":
+            # Plain TTY CLI may confirm interactively (scope.confirm_scope falls
+            # back to input()); non-TTY stdin is refused without prompting.
+            require_scope(target, module=module_key, console=None, assume_yes=False, require=True)
+            return True
+        # Non-interactive callers (e.g. --json) must never be prompted: refuse.
+        raise ScopeNotConfirmed(
+            f"authorization not confirmed for {target!r}; rerun with --authorized (or configure "
+            "require_scope_confirmation=false) after confirming scope."
+        )
+
+    def _scope_note(self, *, authorized: bool, assume_yes: bool, interaction: str) -> str:
+        stamp = utc_iso()
+        label = interaction if interaction in {"cli", "tui"} else "cli"
+        if authorized:
+            return f"authorization confirmed by operator ({label}) at {stamp}"
+        if assume_yes:
+            return f"authorization confirmed by caller ({label}) at {stamp}"
+        if not self.config.require_scope_confirmation:
+            return f"scope confirmation disabled by configuration ({label}) at {stamp}"
+        return f"authorization confirmed interactively ({label}) at {stamp}"
+
+    def ensure_tor(self) -> bool:
+        """Verify Tor when the HTTP client has Tor routing enabled.
+
+        Raises :class:`TorUnavailable` when Tor cannot be verified; there is no
+        clearnet fallback. Returns the verification state.
+        """
+        if not getattr(self.http, "tor_enabled", False):
+            return False
+        if getattr(self.http, "tor_verified", False):
+            return True
+        starter = getattr(self.http, "start_tor", None)
+        if starter is None:
+            return False
+        starter()
+        return bool(getattr(self.http, "tor_verified", False))
+
+    def tor_status(self) -> Any:
+        """Current Tor state as reported by the HTTP client (never faked)."""
+        return self.http.tor_status
+
+    def start_tor(self) -> bool:
+        """Verify and engage Tor routing; raises TorUnavailable on failure."""
+        ok = bool(self.http.start_tor())
+        if ok:
+            self.config.tor_enabled = True
+        return ok
+
+    def stop_tor(self) -> None:
+        """Disable Tor routing for this session (the daemon is left running)."""
+        stopper = getattr(self.http, "stop_tor", None)
+        if stopper is not None:
+            stopper()
+        self.config.tor_enabled = False
+
+    # -- case / DB helpers ------------------------------------------------------
+    def _case_info(self, case: Case, status: str | None = None) -> dict[str, Any]:
+        if status is None:
+            row = self.db.get_case(case.name) or {}
+            status = str(row.get("status", "")) or "open"
+        return {
+            "name": case.name,
+            "path": str(case.path),
+            "module": case.module,
+            "target": case.target,
+            "authorized": bool(case.authorized),
+            "scope_note": case.scope_note,
+            "created_at": case.created_at,
+            "status": status,
+        }
+
+    def list_cases(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Return cases newest first (falls back to legacy case directories)."""
+        return self.manager.list_cases(limit)
+
+    def case_bundle(self, case_name: str) -> dict[str, Any] | None:
+        """Bundle of case + entities + runs; None when the case does not exist.
+
+        Raises PathSafetyError for unsafe names.
+        """
+        path = self.manager.case_path(case_name)
+        bundle = self.db.case_bundle(case_name)
+        if bundle is not None:
+            bundle = dict(bundle)
+            case_dict = dict(bundle.get("case") or {})
+            case_dict["path"] = str(path)
+            bundle["case"] = case_dict
+            return bundle
+        case = self.manager.open(case_name)
+        if case is None:
+            return None
+        return {
+            "case": {
+                "name": case.name,
+                "path": str(case.path),
+                "created_at": case.created_at,
+                "module": case.module,
+                "target": case.target,
+                "authorized": int(bool(case.authorized)),
+                "scope_note": case.scope_note,
+                "status": "legacy",
+            },
+            "entities": self.db.entities_for_case(case_name),
+            "runs": self.db.runs_for_case(case_name),
+            "exported_at": utc_iso(),
+        }
+
+    def delete_case(self, case_name: str) -> bool:
+        """Delete one case directory + DB rows; returns False when it did not exist."""
+        path = self.manager.case_path(case_name)
+        existed = bool(self.db.get_case(case_name)) or path.is_dir() or path.is_symlink()
+        self.manager.delete(case_name)
+        return existed
+
+    def wipe_all(self) -> int:
+        """Delete ALL case directories and wipe the intel DB."""
+        return self.manager.wipe_all()
+
+    def search(self, query: str = "", case: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        """Search stored entities (FTS5 when available)."""
+        return self.db.query_entities(query, case=case, limit=limit)
+
+    def stats(self) -> dict[str, Any]:
+        """Database statistics for the CLI/TUI."""
+        return self.db.stats()
+
+    # -- persistence / reporting ------------------------------------------------
+    def _case_entities(self, case_name: str) -> list[dict[str, Any]]:
+        try:
+            return self.db.entities_for_case(case_name, limit=5000)
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _case_runs(self, case_name: str) -> list[dict[str, Any]]:
+        try:
+            return self.db.runs_for_case(case_name, limit=200)
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _write_dossier(
+        self,
+        case: Any,
+        results: list[Any],
+        entities: list[dict[str, Any]],
+        runs: list[dict[str, Any]],
+        *,
+        ai_brief: Any = None,
+        ai_model: str = "",
+    ) -> tuple[Path | None, str]:
+        """Call report.write_dossier; never raises (returns path/None + error text)."""
+        try:
+            from .report import write_dossier
+        except Exception as exc:  # noqa: BLE001
+            return None, f"report module unavailable: {type(exc).__name__}: {exc}"
+        kwargs: dict[str, Any] = {}
+        if ai_brief is not None:
+            kwargs["ai_brief"] = ai_brief
+            kwargs["ai_model"] = ai_model
+        try:
+            return Path(write_dossier(case, results, entities, runs, **kwargs)), ""
+        except Exception as exc:  # noqa: BLE001
+            return None, f"failed to write dossier: {type(exc).__name__}: {exc}"
+
+    def _synthesize(
+        self,
+        entities: list[dict[str, Any]],
+        results: list[Any],
+        *,
+        requested_model: str | None = None,
+        extra_documents: Any = None,
+        progress: Any = None,
+    ) -> tuple[Any, str]:
+        """Run ai.synthesize; returns (brief|None, error_text)."""
+        if not getattr(self.config.ai, "enabled", True):
+            message = "AI synthesis is disabled in configuration (ai.enabled=false)."
+            try:
+                from .ai import AIBrief
+
+                return AIBrief(text="", error=message, ok=False), ""
+            except Exception:  # noqa: BLE001
+                return None, message
+        try:
+            from .ai import synthesize
+        except Exception as exc:  # noqa: BLE001
+            return None, f"AI module unavailable: {type(exc).__name__}: {exc}"
+        try:
+            brief = synthesize(
+                entities,
+                results,
+                config=self.config,
+                requested_model=requested_model,
+                extra_documents=extra_documents,
+                progress=progress,
+            )
+            return brief, ""
+        except Exception as exc:  # noqa: BLE001 - synthesize should not raise, but never crash callers
+            message = f"AI synthesis failed: {type(exc).__name__}: {exc}"
+            try:
+                from .ai import AIBrief
+
+                return AIBrief(text="", error=message, ok=False), ""
+            except Exception:  # noqa: BLE001
+                return None, message
+
+    def _persist_and_report(
+        self,
+        case: Case,
+        result: Any,
+        *,
+        started: str,
+        finished: str,
+        write_report: bool,
+        ai: bool = False,
+        requested_model: str | None = None,
+        extra_documents: Any = None,
+        progress: Any = None,
+    ) -> dict[str, Any]:
+        """Persist findings/run, set case status, write dossier and optionally synthesize."""
+        inserted = 0
+        try:
+            inserted = int(self.db.add_entities(case.name, list(result.findings or [])))
+        except Exception as exc:  # noqa: BLE001
+            result.error(f"failed to persist findings: {type(exc).__name__}: {exc}")
+        error_text = "\n".join(str(item) for item in (result.errors or []))[:2000]
+        try:
+            self.db.add_run(
+                case.name,
+                result.key or case.module,
+                result.target or case.target,
+                status=result.status,
+                started_at=started,
+                finished_at=finished,
+                error=error_text,
+                result_json=result.to_dict(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            result.error(f"failed to persist run record: {type(exc).__name__}: {exc}")
+        case_status = result.status if result.status in {"ok", "partial", "failed", "skipped"} else "done"
+        try:
+            self.db.set_case_status(case.name, case_status)
+        except Exception:  # noqa: BLE001
+            pass
+        entities = self._case_entities(case.name)
+        runs = self._case_runs(case.name)
+
+        dossier_path: Path | None = None
+        dossier_error = ""
+        if write_report:
+            dossier_path, dossier_error = self._write_dossier(case, [result], entities, runs)
+
+        brief: Any = None
+        ai_error = ""
+        if ai:
+            brief, ai_error = self._synthesize(
+                entities,
+                [result],
+                requested_model=requested_model,
+                extra_documents=extra_documents,
+                progress=progress,
+            )
+            if (
+                write_report
+                and brief is not None
+                and (getattr(brief, "ok", False) or getattr(brief, "text", ""))
+            ):
+                path, error = self._write_dossier(
+                    case,
+                    [result],
+                    entities,
+                    runs,
+                    ai_brief=brief,
+                    ai_model=str(getattr(brief, "model", "") or ""),
+                )
+                if path is not None:
+                    dossier_path = path
+                    dossier_error = ""
+                elif error:
+                    dossier_error = error
+        return {
+            "case": self._case_info(case, case_status),
+            "result": result,
+            "entities": entities,
+            "runs": runs,
+            "dossier_path": str(dossier_path) if dossier_path is not None else None,
+            "inserted": inserted,
+            "brief": brief,
+            "ai_error": ai_error,
+            "dossier_error": dossier_error,
+        }
+
+    # -- module execution -------------------------------------------------------
+    def run_module(
+        self,
+        module_key: str,
+        target: str,
+        *,
+        options: dict[str, Any] | None = None,
+        authorized: bool = False,
+        assume_yes: bool = False,
+        interaction: str = "cli",
+        ai: bool = False,
+        requested_model: str | None = None,
+        write_report: bool = True,
+        extra_documents: Any = None,
+        case_name: str | None = None,
+        scope_note: str | None = None,
+        progress: Any = None,
+    ) -> dict[str, Any]:
+        """Resolve, authorize, run, persist and report one OSINT module.
+
+        ``authorized=True`` means the operator already confirmed authorization
+        (CLI ``--authorized`` or the TUI's scope prompt) and is recorded in the
+        case. Raises ScopeNotConfirmed, PathSafetyError, TorUnavailable or
+        ValueError for pre-run refusals; module errors never escape.
+        """
+        from .modules.base import ModuleContext, ModuleResult
+
+        module = self._resolve_module(module_key)
+        resolved_key = str(getattr(module, "key", "") or module_key)
+        target_text = "" if target is None else str(target)
+        if getattr(module, "needs_target", True) and not target_text.strip():
+            raise ValueError(f"module {resolved_key!r} requires a target")
+        options_dict = dict(options or {})
+        confirmed = self._gate(
+            resolved_key, target_text, authorized=authorized, assume_yes=assume_yes, interaction=interaction
+        )
+        self.ensure_tor()
+        note = scope_note if scope_note is not None else self._scope_note(
+            authorized=authorized, assume_yes=assume_yes, interaction=interaction
+        )
+        case = self.manager.create(
+            resolved_key,
+            target_text,
+            authorized=bool(authorized or confirmed),
+            scope_note=note,
+            case_name=case_name,
+        )
+        started = utc_iso()
+        ctx = ModuleContext(
+            http=self.http,
+            config=self.config,
+            console=self.console,
+            case=case,
+            interactive=interaction in INTERACTIVE_KINDS,
+        )
+        try:
+            result = module.timed_run(ctx, target_text, options_dict)
+        except Exception as exc:  # noqa: BLE001 - never let a module crash the app
+            result = module.result(target_text)
+            result.fail(f"{type(exc).__name__}: {exc}")
+        if not isinstance(result, ModuleResult):
+            fallback = module.result(target_text)
+            fallback.fail(f"module returned {type(result).__name__}, expected ModuleResult")
+            result = fallback
+        finished = utc_iso()
+        return self._persist_and_report(
+            case,
+            result,
+            started=started,
+            finished=finished,
+            write_report=write_report,
+            ai=ai,
+            requested_model=requested_model,
+            extra_documents=extra_documents,
+            progress=progress,
+        )
+
+    # -- external engines -------------------------------------------------------
+    def run_external(
+        self,
+        tool_key: str,
+        target: str,
+        *,
+        options: dict[str, Any] | None = None,
+        authorized: bool = False,
+        assume_yes: bool = False,
+        interaction: str = "cli",
+        write_report: bool = True,
+        echo: bool = False,
+        case_name: str | None = None,
+        open_browser: bool = False,
+        scope_note: str | None = None,
+    ) -> dict[str, Any]:
+        """Run an external engine (maigret/holehe/bbot/IG-detective/SpiderFoot)."""
+        key = external.resolve_tool(tool_key)
+        normalized = external.validate_target(key, target)
+        external.preflight_tool(key, http=self.http, options=options)
+        confirmed = self._gate(
+            key, normalized, authorized=authorized, assume_yes=assume_yes, interaction=interaction
+        )
+        self.ensure_tor()
+        note = scope_note if scope_note is not None else self._scope_note(
+            authorized=authorized, assume_yes=assume_yes, interaction=interaction
+        )
+        case = self.manager.create(
+            key,
+            normalized,
+            authorized=bool(authorized or confirmed),
+            scope_note=note,
+            case_name=case_name,
+        )
+        started = utc_iso()
+        try:
+            ext = external.run_external_tool(
+                case,
+                key,
+                normalized,
+                http=self.http,
+                config=self.config,
+                console=self.console,
+                echo=echo,
+                options=options,
+                open_browser=open_browser,
+            )
+        except (TorUnavailable, external.ExternalToolError) as exc:
+            ext = external.ExternalResult(tool=key, target=normalized, status="failed", errors=[str(exc)])
+        except Exception as exc:  # noqa: BLE001 - external failures never crash the app
+            ext = external.ExternalResult(
+                tool=key,
+                target=normalized,
+                status="failed",
+                errors=[f"{type(exc).__name__}: {exc}"],
+            )
+        finished = utc_iso()
+        result = self._external_to_module_result(key, normalized, ext)
+        outcome = self._persist_and_report(case, result, started=started, finished=finished, write_report=write_report)
+        outcome["external"] = ext
+        return outcome
+
+    def _external_to_module_result(self, key: str, target: str, ext: external.ExternalResult) -> Any:
+        from .modules.base import ModuleResult
+
+        label = external.ENGINES[key]["label"]
+        result = ModuleResult(key=key, title=f"{label}: {target}", target=target)
+        result.status = ext.status if ext.status in {"ok", "partial", "failed", "skipped"} else "ok"
+        result.findings = list(ext.findings or [])
+        result.errors = list(ext.errors or [])
+        for name, items in (ext.sections or {}).items():
+            result.add_section(name, items)
+        result.raw = {
+            "tool": key,
+            "exit_code": ext.exit_code,
+            "command": ext.command,
+            "log_path": ext.log_path,
+            "artifacts": list(ext.artifacts),
+            **dict(ext.raw or {}),
+        }
+        return result
+
+    # -- export / graph / AI ----------------------------------------------------
+    def export_case(self, case_name: str, formats: Any = None) -> dict[str, Path]:
+        """Export one case via report.export_case into its directory."""
+        self.manager.case_path(case_name)  # validate the name (PathSafetyError)
+        case = self.manager.open(case_name)
+        if case is None:
+            raise ValueError(f"case not found: {case_name}")
+        allowed = ("json", "md", "csv", "stix")
+        if formats is None:
+            selected = list(allowed)
+        else:
+            if isinstance(formats, str):
+                formats = [part.strip() for part in formats.split(",")]
+            selected = []
+            for item in formats:
+                key = str(item).strip().lower()
+                if not key:
+                    continue
+                if key not in allowed:
+                    raise ValueError(
+                        f"unsupported export format: {item!r} (choose from {', '.join(allowed)})"
+                    )
+                if key not in selected:
+                    selected.append(key)
+            if not selected:
+                selected = list(allowed)
+        case.path.mkdir(parents=True, exist_ok=True)
+        entities = self.db.entities_for_case(case.name)
+        runs = self.db.runs_for_case(case.name)
+        try:
+            from .report import export_case as report_export
+        except Exception as exc:  # noqa: BLE001
+            raise OrchestratorError(f"report module unavailable: {type(exc).__name__}: {exc}") from exc
+        exported = report_export(case, entities, runs, case.path, formats=tuple(selected))
+        return {str(key): Path(value) for key, value in exported.items()}
+
+    def build_graph(self) -> Path | None:
+        """Build the interactive graph page; None when there are no entities."""
+        entities = self.db.query_entities("", limit=5000)
+        if not entities:
+            return None
+        cases = self.db.list_cases(limit=500)
+        try:
+            from .report import write_graph
+        except Exception as exc:  # noqa: BLE001
+            raise OrchestratorError(f"report module unavailable: {type(exc).__name__}: {exc}") from exc
+        try:
+            path = write_graph(self.config.base_dir, entities, cases)
+        except Exception as exc:  # noqa: BLE001
+            raise OrchestratorError(f"failed to write graph: {type(exc).__name__}: {exc}") from exc
+        return Path(path)
+
+    def _results_from_runs(self, runs: list[dict[str, Any]]) -> list[Any]:
+        """Decode stored run results (chronological) for report/AI consumption."""
+        results: list[Any] = []
+        for row in reversed(runs):
+            raw = row.get("result_json") or ""
+            if not raw:
+                continue
+            try:
+                data = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(data, dict) and data:
+                results.append(data)
+        return results
+
+    def run_ai(
+        self,
+        case_name: str,
+        requested_model: str | None = None,
+        *,
+        progress: Any = None,
+        write_report: bool = True,
+    ) -> dict[str, Any]:
+        """Synthesize an AI brief for a stored case and rewrite its dossier."""
+        self.manager.case_path(case_name)  # validate the name (PathSafetyError)
+        case = self.manager.open(case_name)
+        if case is None:
+            raise ValueError(f"case not found: {case_name}")
+        entities = self._case_entities(case_name)
+        runs = self._case_runs(case_name)
+        results = self._results_from_runs(runs)
+        if not entities and not results and not runs:
+            raise ValueError(f"case {case_name!r} has no stored intel to synthesize (run a module first)")
+        brief, ai_error = self._synthesize(
+            entities,
+            results,
+            requested_model=requested_model,
+            progress=progress,
+        )
+        dossier_path: Path | None = None
+        dossier_error = ""
+        if brief is not None and write_report:
+            if getattr(brief, "ok", False) and getattr(brief, "text", ""):
+                dossier_path, dossier_error = self._write_dossier(
+                    case,
+                    results,
+                    entities,
+                    runs,
+                    ai_brief=brief,
+                    ai_model=str(getattr(brief, "model", "") or ""),
+                )
+        row = self.db.get_case(case_name) or {}
+        return {
+            "case": self._case_info(case, str(row.get("status", "")) or "open"),
+            "brief": brief,
+            "ai_error": ai_error,
+            "dossier_path": str(dossier_path) if dossier_path is not None else None,
+            "dossier_error": dossier_error,
+            "entities": entities,
+            "runs": runs,
+        }
+
+    # -- tools / lifecycle ------------------------------------------------------
+    def tools(self, *, versions: bool = True, refresh: bool = False) -> list[dict[str, Any]]:
+        """External engine availability/version/path rows."""
+        return external.available_tools(versions=versions, refresh=refresh)
+
+    def support_tools(self) -> list[dict[str, Any]]:
+        """Helper binary status rows (proxychains4, curl, exiftool, ollama)."""
+        return external.support_status()
+
+    def close(self) -> None:
+        """Release session resources (HTTP requests and DB handles are per-call)."""
+        self._closed = True
+
+    def __enter__(self) -> "Orchestrator":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
+__all__ = ["Orchestrator", "OrchestratorError", "TorUnavailable", "PathSafetyError"]

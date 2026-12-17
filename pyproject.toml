@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jihaz"
+version = "2.0.0"
+description = "JIHĀZ AL-ISTIKHBĀRĀT — local-first, passive OSINT workstation with Tor verification, intel DB and local AI synthesis"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "JIHĀZ contributors" }]
+keywords = ["osint", "tor", "reconnaissance", "intelligence"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Environment :: Console",
+    "Topic :: Security",
+]
+dependencies = [
+    "rich",
+    "phonenumbers",
+]
+
+[project.scripts]
+jihaz = "jihaz.cli:main"
+osint = "jihaz.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["jihaz*"]
+namespaces = false

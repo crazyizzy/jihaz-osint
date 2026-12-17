@@ -1,45 +1,210 @@
-# JIHĀZ AL-ISTIKHBĀRĀT // Local-First OSINT Command Suite
+# JIHĀZ AL-ISTIKHBĀRĀT — Local-First OSINT Workstation (v2)
 
-A self-contained, zero-subscription OSINT workstation built in Python with a live terminal HUD, persistent SQLite cross-case correlation, an interactive constellation graph (`GRAPH.html`), end-to-end Tor routing, and a custom fine-tuned **1B local LLM telemetry synthesizer (`jihaz-1b`)**.
+A self-contained, local-first OSINT suite: passive public-source reconnaissance across identity,
+infrastructure and specialized targets, persisted in SQLite, rendered into escaped HTML dossiers,
+exported as JSON/Markdown/CSV/STIX 2.1, and optionally synthesized by a local Ollama model.
+No cloud API keys are required; optional providers activate only when you configure them.
 
-## Why a 1B Parameter Model? (Design Philosophy)
-* **AI Should Not Replace Human Reasoning:** Chasing novel deductive reasoning in LLMs for intelligence work is a flawed goal—machines cannot outperform human analysts at contextual judgment, intuition, and investigative synthesis, and trying to force them to do so only introduces confident hallucinations.
-* **Deterministic Outer Architecture + Narrow 1B Execution:** Instead of feeding raw, multi-megabyte HTML/JSON dumps into a massive model, Python deterministically extracts verified entities from `intel.db` and slices them into tight **1,800-character map-reduce windows**. A custom fine-tuned **1B parameter model (`jihaz-1b`, based on `Llama-3.2-1B`)** then performs one narrow, predictable job: organizing verified telemetry into a clean 3-part dossier at 50–90 tokens/sec offline on a standard laptop CPU.
-* **100% Local Sovereignty & Full-Stack Tor (`[T]`):** Zero cloud API keys, zero external telemetry, and end-to-end Tor routing across both CLI binaries (`proxychains4`) and Python HTTP requests (`127.0.0.1:9050`).
+> **Authorized use only.** Only investigate targets you are authorized to investigate (scope letter,
+> bug-bounty rules, or your own assets). The tool queries publicly accessible sources and is intended
+> for authorized security research, threat intelligence and education.
+
+## What's new in v2
+
+- Rebuilt as a modular Python package (`jihaz/`) with 15 capability modules and an auto-discovery registry.
+- **15 modules**: `username`, `email`, `headers`, `phone`, `github`, `telegram`, `roblox`, `domain`, `ip`,
+  `webarchive`, `darkweb`, `crypto`, `geoint`, `filemeta`, `image`.
+- **Safety hardening**: authorization confirmation gate, strict HTTPS, real Tor kill-switch (no silent
+  clearnet fallback), verified Tor state, path-safe case names, HTML/JS-escaped reports, formula-safe CSV,
+  no `shell=True`, no raw scraped markup in terminal output.
+- **Unified CLI + TUI**: scriptable JSON output, non-interactive runs, case/DB management, exports, graph.
+- **AI briefs**: deterministic pre-filter → local Ollama map-reduce with untrusted-telemetry delimiters,
+  truncation accounting, grounding guard and a deterministic fallback when a tiny model returns placeholder
+  text. Default preferred model on this workstation is `huihui_ai/qwen2.5-abliterate:0.5b` (configurable).
+- **External engines** (optional): maigret, holehe, bbot, IG-detective, SpiderFoot wrappers with case logging.
+- Verified with an offline test suite (see `tests/`) and a static repo/supply-chain audit (`docs/repo_audit.md`).
 
 ## Modules
-* **`[1]` Username Deep Recon:** Maigret (3,000+ platforms + HTML dossier)
-* **`[2]` Email & Breach Intel:** Holehe + XposedOrNot leak lookup
-* **`[3]` Domain Attack Surface:** BBOT (`subdomain-enum` & `kitchen-sink`)
-* **`[4]` Full Person Pivot:** Chained XposedOrNot + Holehe + Maigret
-* **`[5]` Phone Signal Intel:** E.164 carrier, region, line type & timezone telemetry
-* **`[6]` IP & CVE Infrastructure:** Keyless Shodan InternetDB + ASN/Geo
-* **`[7]` File & EXIF Forensics:** ExifTool metadata & GPS coordinate extraction
-* **`[8]` Wayback & Dork Engine:** Wayback CDX archived endpoint enumeration
-* **`[9]` Instagram OSINT:** `IG-detective` integration
-* **`[W]` Crypto Wallet Tracer:** Keyless BTC (`mempool.space`) & ETH (`BlockCypher`) ledger lookups
-* **`[D]` Dark-Web & SSL Recon:** `crt.sh` Certificate Transparency + Ahmia `.onion` search
-* **`[P]` Telegram & Visual Pivot:** `t.me`, `tgstat`, Yandex, Google Lens & TinEye pivots
-* **`[A]` Aviation & Maritime GEOINT:** Live OpenSky ADS-B transponder telemetry & tracking portals
-* **`[H]` Origin-IP Unmasker & Header Forensics:** SPF/MX/subdomain origin IP discovery & `.eml` hop/auth parser
-* **`[L]` Pattern-of-Life (CHRONINT) & GitHub Leaks:** Extracts `.gitconfig` commit emails & estimates local timezone/sleep hours
-* **`[Z]` Local AI Brief Generator:** Offline Ollama map-reduce synthesizer (`jihaz-1b`)
-* **`[F]` SpiderFoot Web Engine** | **`[G]` Tactical Nexus Graph** | **`[S]` SQLite Intel-DB** | **`[C]` Case & Dossier Archive**
 
-## Quick Install
+| Key | Category | Target | What it gathers |
+|---|---|---|---|
+| `username` | identity | username | Native account discovery across public JSON APIs + optional `maigret` |
+| `email` | identity | email | MX/SPF/DMARC via DoH, Gravatar, XposedOrNot/HIBP breaches |
+| `headers` | identity | raw headers / `.eml` | Received-hop chronology, public IPs, auth results, Message-ID/mailer |
+| `phone` | identity | phone (+country code) | E.164, region, carrier, line type, timezone, pivot links |
+| `github` | identity | GitHub username | Profile, orgs, repos, gists, keys metadata, commit emails, heuristic ChronINT |
+| `telegram` | identity | `@handle` / t.me URL | Public preview, channel counters, encoded search/visual pivots |
+| `roblox` | identity | Roblox username / ID | Public profile, avatar, counts, groups, public creations (presence opt-in, off by default) |
+| `domain` | infrastructure | domain | DNS records, SPF/DMARC/DKIM, crt.sh subdomains/certs, RDAP, security.txt/robots (optional) |
+| `ip` | infrastructure | IP address | Geo/ASN, Shodan InternetDB ports/CVEs, RDAP netblock, PTR, optional AbuseIPDB/VirusTotal |
+| `webarchive` | infrastructure | domain | Wayback CDX, Common Crawl index, urlscan.io, dork links |
+| `darkweb` | infrastructure | domain / keyword / `.onion` | crt.sh CT, Ahmia index, Tor-only `.onion` fetch when Tor is verified |
+| `crypto` | specialized | BTC/ETH address | Balance, tx count/summaries via mempool.space / Blockchair / BlockCypher |
+| `geoint` | specialized | ICAO24 / tail / MMSI / `lat,lon` | OpenSky ADS-B snapshot, Nominatim reverse geocode, OSINT pivot links |
+| `filemeta` | specialized | local file | MD5/SHA-1/SHA-256/BLAKE2b, magic-byte type, exiftool metadata + GPS, optional VT hash |
+| `image` | specialized | image URL | Correctly encoded reverse-image pivots (Lens, Yandex, TinEye, Bing, SauceNAO) |
+
+## Install
+
+Requirements: Python 3.11+, `rich`, `phonenumbers` (installed by the script), `curl` for Tor routing.
+
 ```bash
-git clone https://https://github.com
-
+git clone https://github.com/crazyizzy/jihaz-osint.git
 cd jihaz-osint
 ./install.sh
-osint
+osint            # interactive TUI
+osint --help     # non-interactive CLI
 ```
 
-## Disclaimer
-This project queries publicly accessible open-source intelligence endpoints and is intended strictly for authorized security research, threat intelligence, and educational purposes.
-## Credits & Upstream Engines
-JIHĀZ-OSINT orchestrates and correlates data from the following open-source projects and public intelligence APIs:
+`install.sh` copies the package to `~/.local/share/jihaz`, installs `osint`/`jihaz` launchers into
+`~/.local/bin`, and installs the two Python dependencies. It does **not** install external engines, edit
+shell rc files, or download any AI model. Run `osint tools` to see which optional engines are available.
 
-* **CLI & Framework Engines:** [Maigret](https://https://github.com/soxoj/maigret), [Holehe](https://https://github.com/megadose/holehe), [BBOT](https://https://github.com/blacklanternsecurity/bbot), [SpiderFoot](https://https://github.com/smicallef/spiderfoot), `IG-detective`, [ExifTool](https://exiftool.org/), [Rich](https://https://github.com/Textualize/rich), and [phonenumbers](https://https://github.com/daviddrysdale/python-phonenumbers).
-* **Public Telemetry & APIs:** [XposedOrNot](https://xposedornot.com/), [Shodan InternetDB](https://internetdb.shodan.io/), [Wayback Machine CDX](https://web.archive.org/), [crt.sh](https://crt.sh/), [Ahmia](https://ahmia.fi/), [mempool.space](https://mempool.space/), [BlockCypher](https://www.blockcypher.com/), [OpenSky Network](https://opensky-network.org/), [Google DNS-over-HTTPS](https://dns.google/), and the [GitHub Public API](https://api.https://github.com/).
-* **Local AI & Fine-Tuning Stack:** [Meta Llama 3.2 (1B)](https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct), [Unsloth](https://https://github.com/unslothai/unsloth), and [Ollama](https://ollama.com/).
+Optional external engines (detected at runtime, never auto-installed):
+`maigret`, `holehe`, `bbot`, `exiftool`, `IG-detective`, `SpiderFoot`, `proxychains4` (for wrapping
+external tools under Tor), and Ollama for AI briefs.
+
+## CLI
+
+```bash
+osint modules                                       # list modules and options
+osint tools                                         # external engine availability
+osint run domain example.com --authorized           # write a case + HTML dossier
+osint run email user@example.com --authorized --json  # machine-readable output
+osint run roblox Roblox --authorized --option include_presence=false
+osint run filemeta /path/to/image.jpg --authorized
+osint run domain example.com --authorized --ai --model huihui_ai/qwen2.5-abliterate:0.5b
+osint external holehe user@example.com --authorized # optional engine wrapper
+osint external bbot example.com --authorized --option preset=subdomain-enum
+osint ai <case-name> --model <ollama-tag>           # synthesize a brief for a stored case
+osint cases list | show <case> | export <case> --format stix | delete <case> | wipe --yes
+osint db search "8.8.8.8" | stats
+osint graph                                         # writes ~/osint_cases/GRAPH.html
+osint tor status | start | stop
+```
+
+- `--authorized` is required for non-interactive runs when scope confirmation is enabled (default). In an
+  interactive TTY you can type `YES` at the prompt instead.
+- `--json` emits pure JSON on stdout (warnings/errors on stderr) and never prompts.
+- Exit codes: `0` ok/partial, `1` failed module result, `2` scope/usage/validation/routing errors.
+- Module options use `--option key=value`. See `osint modules --json`.
+
+The HUD/TUI (`osint` with no subcommand) exposes the same modules plus external engines, Tor menu, graph,
+case archive (open dossier, export, delete, wipe-all), intel DB search, AI briefs and SpiderFoot.
+
+## Authorization & operational security
+
+- Every run goes through an authorization confirmation prompt (disable via `require_scope_confirmation = false`
+  only when operating under your own established scope). Active runs are refused without confirmation.
+- **Tor**: `--tor` / `[T]` verifies the exit with `check.torproject.org` before marking Tor active. Requests
+  use `curl --socks5-hostname`; if the proxy is down or curl is missing the request fails instead of falling
+  back to clearnet. External engines are wrapped with `proxychains4` only when it exists; otherwise they are
+  refused while Tor is active. The tool never invokes `sudo` unless `allow_sudo_tor_start` is configured.
+- Case names are sanitized; target input can never escape `~/osint_cases`. Dossiers, graph data, Markdown,
+  CSV and STIX exports escape untrusted text (no HTML/JS injection; CSV formula neutralization).
+- Roblox presence is opt-in (`include_presence=true`) and anonymous-only; the module never uses cookies,
+  CSRF tokens, login calls or private endpoints.
+- Optional API keys stay in config/env and are redacted from logs/output. No API keys are required.
+
+## AI briefs
+
+AI synthesis is **opt-in** (CLI `--ai`, TUI `[Z]`, or `osint ai <case>` after an `--ai` run or via the cases menu).
+It uses a local Ollama host (`http://127.0.0.1:11434` by default) and never routes model calls through Tor.
+
+- Deterministic pre-filter: only stored entities and module result sections are supplied (raw module `raw`
+  payloads and run JSON are excluded); secret-like values are redacted.
+- Map-reduce uses short prompts, `temperature: 0.0`, bounded output tokens, explicit truncation accounting
+  (`used_chars`/`dropped_chars`), and wraps telemetry in untrusted-data delimiters.
+- Grounding guard (`ai.grounding_check = true`, default): identifier-like tokens in the model output that do
+  not occur in the supplied telemetry are listed in `unverified` with a warning.
+- Tiny-model quality guard: if a model returns placeholder-only output (e.g. `Not observed in collected
+  data.`), the tool replaces it with a clearly-labelled deterministic brief built only from stored evidence.
+- All AI output is treated as untrusted text, escaped in reports, and labelled `MODEL-GENERATED — NOT
+  VERIFIED`. Abliterated models are supported by exact tag but are **not** a security boundary; the grounding
+  guard, local-only inference, no tool access, output escaping and analyst review are the safeguards.
+
+Model selection: any installed Ollama tag can be requested with `--model` or `JIHAZ_AI_MODEL`. Default
+preference order starts with `huihui_ai/qwen2.5-abliterate:0.5b` on this workstation, then `jihaz-1b`,
+`huihui_ai/qwen3-abliterated:0.6b`, `huihui_ai/qwen2.5-abliterate:1.5b`, and larger instruct models.
+`install.sh` only reports which models are present; pull models yourself (`ollama pull <tag>`).
+
+## Configuration
+
+TOML at `~/.config/jihaz/config.toml` (or `--config PATH`); environment variables override the file.
+
+```toml
+base_dir = "~/osint_cases"     # db_path defaults to <base_dir>/intel.db
+tor_enabled = false
+tor_host = "127.0.0.1"
+tor_port = 9050
+tor_strict = true              # never silently fall back to clearnet while Tor is active
+allow_plain_http = false
+require_scope_confirmation = true
+rate_limit = 0.5               # minimum seconds between requests to the same host
+# github_token = "..."
+# hibp_api_key = "..."
+# urlscan_api_key = "..."
+# abuseipdb_api_key = "..."
+# shodan_api_key = "..."
+# virustotal_api_key = "..."
+
+[ai]
+enabled = true
+host = "http://127.0.0.1:11434"
+preferred_models = ["huihui_ai/qwen2.5-abliterate:0.5b", "jihaz-1b"]
+chunk_chars = 3500
+max_total_chars = 60000
+per_file_chars = 8000
+num_ctx = 8192
+timeout = 180
+grounding_check = true
+```
+
+Environment overrides include `JIHAZ_BASE_DIR`, `JIHAZ_TOR`, `JIHAZ_TOR_HOST`, `JIHAZ_TOR_PORT`,
+`JIHAZ_RATE_LIMIT`, `JIHAZ_AI_MODEL`, `JIHAZ_AI_HOST`, `JIHAZ_AI_DISABLED`, and the token variables
+`GITHUB_TOKEN`, `HIBP_API_KEY`, `URLSCAN_API_KEY`, `ABUSEIPDB_API_KEY`, `SHODAN_API_KEY`,
+`VIRUSTOTAL_API_KEY` (prefixed `JIHAZ_` forms also accepted).
+
+## Data layout
+
+```
+~/osint_cases/
+  intel.db              # SQLite: cases, entities, runs, FTS5 search index
+  GRAPH.html            # generated interactive nexus graph
+  <module>_<target>_<timestamp>/
+    DOSSIER.html        # escaped HTML dossier + findings + errors + runs + AI section
+    <module>.json/.md/.csv/.stix.json   # exports (cases export)
+    <engine>.log        # external engine logs
+```
+
+Legacy v1 case directories under `~/osint_cases` remain readable; `cases list` includes DB cases and legacy
+directories, and `cases wipe` deletes **all** case directories and DB records (it no longer stops at 20).
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The suite is offline: stdlib `unittest` with fake HTTP clients, temporary directories and no network calls.
+
+## Provenance / repo audit
+
+Native implementations were written for this package; no third-party Roblox OSINT repository code was
+vendored or executed. Candidate repositories were statically audited (clones under `/tmp`, no execution);
+see [docs/repo_audit.md](docs/repo_audit.md) for verdicts, malicious/cautionary examples, and the public
+endpoint list used by the native `roblox` module.
+
+## Limitations
+
+- Third-party endpoints and legacy Roblox APIs can change or rate-limit; modules degrade to `partial` with
+  errors recorded in the dossier. External accounts/keys are optional for some providers.
+- ETH balance lookup depends on Blockchair/BlockCypher availability; BTC uses mempool.space.
+- GEOINT/social data is point-in-time public data; carrier/region/timezone and activity-timezone estimates
+  are labelled approximate/heuristic. Reverse-image modules build pivot links and do not upload images.
+- A 0.5B model is a formatter, not an analyst; verify every AI statement against the evidence table.
+- Static repo audits are not a proof of absence of malicious behavior; do not execute untrusted clones.
+
+## License
+
+MIT (see `LICENSE`). Upstream external engines keep their own licenses and are invoked as separate programs.
