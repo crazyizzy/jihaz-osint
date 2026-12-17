@@ -128,6 +128,10 @@ preference order starts with `huihui_ai/qwen2.5-abliterate:0.5b` on this worksta
 `huihui_ai/qwen3-abliterated:0.6b`, `huihui_ai/qwen2.5-abliterate:1.5b`, and larger instruct models.
 `install.sh` only reports which models are present; pull models yourself (`ollama pull <tag>`).
 
+Pre-trained artifacts on Hugging Face: the legacy local model
+[`crazyizzy/jihaz-1b`](https://huggingface.co/crazyizzy/jihaz-1b) and its synthetic
+training dataset [`crazyizzy/jihaz-1b-telemetry-dataset`](https://huggingface.co/datasets/crazyizzy/jihaz-1b-telemetry-dataset).
+
 ## Configuration
 
 TOML at `~/.config/jihaz/config.toml` (or `--config PATH`); environment variables override the file.
