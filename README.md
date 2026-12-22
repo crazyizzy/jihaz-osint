@@ -11,9 +11,9 @@ No cloud API keys are required; optional providers activate only when you config
 
 ## What's new in v2
 
-- Rebuilt as a modular Python package (`jihaz/`) with 16 capability modules and an auto-discovery registry.
-- **16 modules**: `username`, `email`, `headers`, `phone`, `github`, `telegram`, `roblox`, `domain`, `ip`,
-  `webarchive`, `darkweb`, `crypto`, `geoint`, `filemeta`, `image`, `dorks`.
+- Rebuilt as a modular Python package (`jihaz/`) with 17 capability modules and an auto-discovery registry.
+- **17 modules**: `username`, `email`, `headers`, `phone`, `github`, `telegram`, `roblox`, `domain`, `ip`,
+  `webarchive`, `darkweb`, `crypto`, `geoint`, `filemeta`, `image`, `dorks`, `search`.
 - **Safety hardening**: authorization confirmation gate, strict HTTPS, real Tor kill-switch (no silent
   clearnet fallback), verified Tor state, path-safe case names, HTML/JS-escaped reports, formula-safe CSV,
   no `shell=True`, no raw scraped markup in terminal output.
@@ -44,6 +44,7 @@ No cloud API keys are required; optional providers activate only when you config
 | `filemeta` | specialized | local file | MD5/SHA-1/SHA-256/BLAKE2b, magic-byte type, exiftool metadata + GPS, optional VT hash |
 | `image` | specialized | image URL | Correctly encoded reverse-image pivots (Lens, Yandex, TinEye, Bing, SauceNAO) |
 | `dorks` | specialized | domain / email / username / IP / URL / keyword | Google/Bing/DuckDuckGo dork queries and encoded search links (generated, never fetched) |
+| `search` | specialized | query / dork | DuckDuckGo/Bing search-result parsing (titles, snippets, URLs; result pages not fetched) |
 
 ## Install
 
@@ -79,6 +80,7 @@ osint run filemeta /path/to/image.jpg --authorized
 osint run domain example.com --authorized --model huihui_ai/qwen2.5-abliterate:0.5b
 osint run domain example.com --authorized --no-ai   # skip AI synthesis
 osint run dorks example.com --authorized --json
+osint run search "example.com filetype:pdf" --authorized --option engine=bing
 osint external holehe user@example.com --authorized # optional engine wrapper
 osint external bbot example.com --authorized --option preset=subdomain-enum
 osint ai <case-name> --model <ollama-tag>           # synthesize a brief for a stored case
@@ -100,15 +102,23 @@ case archive (open dossier, export, delete, wipe-all), intel DB search, AI brief
 ## Runway (guided passive pass)
 
 `osint runway` takes what you already know (or prompts with a seed form in an interactive terminal) and
-plans a bounded passive pass: initial modules by seed type, automatic pivots from findings, one case folder,
-one dossier, and one AI brief at the end.
+plans a bounded passive pass: initial modules by seed type, prioritized automatic pivots, repetitive
+evidence analysis, one case folder, one dossier, and one AI brief at the end.
 
-- Defaults: max 12 module runs, pivot depth 2, 300s wall-clock limit; dedupe/completed steps and a queue cap.
-- Only passive internal modules run automatically; external engines stay explicit and opt-in.
+- Defaults: max 16 module runs, pivot depth 3, 480s wall-clock limit, 3 AI reasoning rounds; lead queue is
+  priority-ordered and deduplicated, with a queue cap and budget/time checks.
+- Each pivot round runs the deterministic evidence analyst (`jihaz/analysis.py`): it corroborates entities
+  across independent sources, scores confidence, builds identity/email hypotheses, highlights gaps and
+  compares source quality. Its high-confidence grounded leads are auto-queued; low-confidence leads (e.g.
+  name-derived handle guesses) are held for AI reasoning/approval.
+- Only passive internal modules run automatically (including `search` and `dorks`); external engines stay
+  explicit and opt-in. Search result pages and external links are not fetched by search/dork modules.
 - `--max-runs`, `--max-depth`, `--time-limit`, `--no-report`, `--no-ai`, `--model`, `--case-name` and `--tor` are supported.
-- `--ai-reasoning` (interactive only) asks the local model for extra next steps from current evidence. Every
-  suggestion is validated against the module registry, allowed target type, and existing evidence, then
-  requires explicit `Y` approval before it runs; declined/invalid suggestions are logged in the dossier.
+- `--ai-reasoning` (interactive only) gives the local model the deterministic candidate lead list and asks it
+  to select up to N next steps. Every suggestion is validated against the module registry, allowed target
+  type, and candidate/evidence grounding, then requires explicit `Y` approval before it runs; declined,
+  duplicate, and invalid suggestions are logged in the dossier. Tiny-model answers that echo candidate numbers
+  instead of module names are mapped back to the validated candidate list.
 - TUI: `[R] RUNWAY` opens the seed form and the optional AI-reasoning toggle.
 
 ## Authorization & operational security

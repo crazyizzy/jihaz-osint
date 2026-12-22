@@ -26,6 +26,7 @@ class RunwayStep:
     reason: str = ""
     depth: int = 0
     source: str = "seed"
+    priority: int = 50
     meta: dict[str, Any] = field(default_factory=dict)
 
     def dedupe_key(self) -> tuple[str, str]:
@@ -38,6 +39,7 @@ class RunwayStep:
             "reason": self.reason,
             "depth": self.depth,
             "source": self.source,
+            "priority": self.priority,
         }
 
 
@@ -101,23 +103,49 @@ def valid_target_for(module: str, target: str) -> str | None:
         if module == "filemeta":
             path = Path(text).expanduser()
             return str(path) if path.is_file() else None
-        if module == "dorks":
+        if module == "headers":
+            path = Path(text).expanduser()
+            if path.is_file():
+                return str(path)
+            if "\n" in text or re.search(r"(?im)^(received|from|return-path|message-id):", text):
+                return text
+            return None
+        if module == "image":
+            try:
+                parts = urlsplit(text)
+            except ValueError:
+                return None
+            if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
+                return None
+            if not parts.path.lower().endswith(IMAGE_EXTENSIONS):
+                return None
+            return text
+        if module == "darkweb":
+            return text
+        if module in {"dorks", "search"}:
             return text
     except ValueError:
         return None
     return text if module == "geoint" else None
 
 
-def _seed_step(module: str, value: str, kind: str, depth: int = 0) -> RunwayStep | None:
+def _seed_step(module: str, value: str, kind: str, depth: int = 0, priority: int = 50) -> RunwayStep | None:
     target = value
     if module == "dorks" and kind == "username" and not value.startswith("@"):
         target = "@" + value
     normalized = valid_target_for(module, target)
-    if module == "dorks":
+    if module in {"dorks", "search"}:
         normalized = strip_ansi(target).strip() or None
     if not normalized:
         return None
-    return RunwayStep(module=module, target=normalized, reason=f"seed classified as {kind}", depth=depth, source="seed")
+    return RunwayStep(
+        module=module,
+        target=normalized,
+        reason=f"seed classified as {kind}",
+        depth=depth,
+        source="seed",
+        priority=priority,
+    )
 
 
 def initial_steps(seeds: list[str]) -> list[RunwayStep]:
@@ -138,34 +166,41 @@ def initial_steps(seeds: list[str]) -> list[RunwayStep]:
         if not kind:
             continue
         mapping = {
-            "domain": ["domain", "webarchive", "dorks"],
-            "email": ["email", "dorks"],
-            "username": ["username", "github", "telegram", "roblox", "dorks"],
-            "ip": ["ip", "dorks"],
-            "phone": ["phone", "dorks"],
-            "file": ["filemeta"],
-            "wallet": ["crypto"],
-            "geoint": ["geoint", "dorks"],
-            "keyword": ["dorks"],
-            "url": ["webarchive", "dorks"],
+            "domain": [("domain", 100), ("webarchive", 65), ("search", 60), ("dorks", 55)],
+            "email": [("email", 100), ("search", 80), ("dorks", 55)],
+            "username": [
+                ("username", 100), ("github", 85), ("telegram", 75), ("roblox", 70),
+                ("search", 80), ("dorks", 55),
+            ],
+            "ip": [("ip", 100), ("search", 60), ("dorks", 50)],
+            "phone": [("phone", 100), ("search", 65), ("dorks", 50)],
+            "file": [("filemeta", 100)],
+            "wallet": [("crypto", 100)],
+            "geoint": [("geoint", 100), ("dorks", 50)],
+            "keyword": [("search", 90), ("dorks", 65)],
+            "url": [("webarchive", 90), ("search", 70), ("dorks", 55)],
         }
-        for module in mapping.get(kind, ["dorks"]):
-            add(_seed_step(module, value, kind))
+        for module, priority in mapping.get(kind, [("dorks", 50)]):
+            add(_seed_step(module, value, kind, priority=priority))
         if kind == "keyword" and re.fullmatch(r"[A-Za-z0-9._-]{3,30}", value) and not value.isdigit():
-            add(_seed_step("username", value, "handle-like keyword"))
+            add(_seed_step("username", value, "handle-like keyword", priority=85))
+            add(RunwayStep(module="search", target=value, reason="handle-like keyword", priority=80))
         if kind == "url":
             parts = urlsplit(value)
             host = (parts.hostname or "").strip()
             if host:
                 try:
-                    add(_seed_step("domain", normalize_domain(host), "URL host"))
+                    add(_seed_step("domain", normalize_domain(host), "URL host", priority=85))
                 except ValueError:
                     try:
-                        add(_seed_step("ip", str(parse_ip(host)), "URL host IP"))
+                        add(_seed_step("ip", str(parse_ip(host)), "URL host IP", priority=85))
                     except ValueError:
                         pass
             if parts.path.lower().endswith(IMAGE_EXTENSIONS):
-                add(RunwayStep(module="image", target=value, reason="seed URL looks like an image", depth=0, source="seed"))
+                add(RunwayStep(
+                    module="image", target=value, reason="seed URL looks like an image",
+                    depth=0, source="seed", priority=80,
+                ))
     return steps
 
 
@@ -178,11 +213,14 @@ def pivot_steps_for(result: Any, depth: int, *, max_depth: int = 2) -> list[Runw
     steps: list[RunwayStep] = []
     seen: set[tuple[str, str]] = set()
 
-    def add(module: str, target: str, why: str) -> None:
+    def add(module: str, target: str, why: str, priority: int = 60) -> None:
         normalized = valid_target_for(module, target)
         if not normalized:
             return
-        step = RunwayStep(module=module, target=normalized, reason=f"{why} ({key})", depth=depth + 1, source="pivot")
+        step = RunwayStep(
+            module=module, target=normalized, reason=f"{why} ({key})",
+            depth=depth + 1, source="pivot", priority=priority,
+        )
         if step.dedupe_key() not in seen and len(steps) < MAX_PIVOTS_PER_RESULT:
             seen.add(step.dedupe_key())
             steps.append(step)
@@ -200,30 +238,30 @@ def pivot_steps_for(result: Any, depth: int, *, max_depth: int = 2) -> list[Runw
             except ValueError:
                 continue
             counts["email"] += 1
-            add("email", email, "email pivot")
+            add("email", email, "email pivot", 95)
             try:
                 domain = normalize_domain(email.rsplit("@", 1)[1])
                 if counts["domain"] < 2:
                     counts["domain"] += 1
-                    add("domain", domain, "domain from email")
+                    add("domain", domain, "domain from email", 80)
             except ValueError:
                 pass
         elif etype == "domain" and counts["domain"] < 2:
             counts["domain"] += 1
-            add("domain", value, "domain pivot")
+            add("domain", value, "domain pivot", 85)
         elif etype in {"ip", "ipv6"} and counts["ip"] < 2:
             counts["ip"] += 1
-            add("ip", value, "IP pivot")
+            add("ip", value, "IP pivot", 85)
         elif etype in {"username", "handle"} and counts["username"] < 2:
             counts["username"] += 1
-            add("github", value, "username pivot")
-            add("telegram", value, "username pivot")
+            add("github", value, "username pivot", 80)
+            add("telegram", value, "username pivot", 70)
         elif etype == "wallet" and counts["wallet"] < 1:
             counts["wallet"] += 1
-            add("crypto", value, "wallet pivot")
+            add("crypto", value, "wallet pivot", 85)
         elif etype == "phone" and counts["phone"] < 1:
             counts["phone"] += 1
-            add("phone", value, "phone pivot")
+            add("phone", value, "phone pivot", 85)
     return steps
 
 

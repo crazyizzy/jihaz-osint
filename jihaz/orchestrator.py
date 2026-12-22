@@ -684,13 +684,13 @@ class Orchestrator:
         authorized: bool = False,
         assume_yes: bool = False,
         interaction: str = "cli",
-        max_runs: int = 12,
-        max_depth: int = 2,
-        time_limit: float = 300.0,
+        max_runs: int = 16,
+        max_depth: int = 3,
+        time_limit: float = 480.0,
         ai: bool = True,
         ai_reasoning: bool = False,
-        max_ai_rounds: int = 2,
-        max_ai_suggestions: int = 4,
+        max_ai_rounds: int = 3,
+        max_ai_suggestions: int = 5,
         requested_model: str | None = None,
         write_report: bool = True,
         case_name: str | None = None,
@@ -709,7 +709,13 @@ class Orchestrator:
 
         from .modules import discover_modules
         from .modules.base import ModuleContext, ModuleResult
-        from .runway import RunwayStep, initial_steps, pivot_steps_for, validate_ai_suggestion
+        from .runway import (
+            RunwayStep,
+            initial_steps,
+            pivot_steps_for,
+            valid_target_for,
+            validate_ai_suggestion,
+        )
 
         clean_seeds = [str(item).strip() for item in (seeds or []) if str(item).strip()]
         if not clean_seeds:
@@ -742,21 +748,42 @@ class Orchestrator:
         emit = progress or (lambda _message: None)
         modules = discover_modules()
         queue: list[RunwayStep] = initial_steps(clean_seeds)
+        pending: set[tuple[str, str]] = {step.dedupe_key() for step in queue}
+        queue.sort(key=lambda item: (-item.priority, item.depth, item.source))
         completed: set[tuple[str, str]] = set()
         results: list[Any] = []
         executed: list[dict[str, Any]] = []
         skipped: list[str] = []
         suggestions_log: list[dict[str, Any]] = []
+        analysis_state: dict[str, Any] = {}
         inserted = 0
         start = _time.monotonic()
+        run_started = utc_iso()
         interrupted = False
         ai_rounds = 0
 
+        def analyze_now() -> dict[str, Any]:
+            try:
+                from .analysis import analyze_evidence
+
+                return analyze_evidence(
+                    self._case_entities(case.name), results, seeds=clean_seeds
+                )
+            except Exception as exc:  # noqa: BLE001 - analysis is best-effort
+                return {
+                    "sections": {"ANALYSIS UNAVAILABLE": [f"{type(exc).__name__}: {exc}"]},
+                    "hypotheses": [],
+                    "candidate_steps": [],
+                    "gaps": [],
+                }
+
         def enqueue(step: RunwayStep) -> bool:
             key = step.dedupe_key()
-            if key in completed or any(queued.dedupe_key() == key for queued in queue):
+            if key in completed or key in pending:
                 return False
             queue.append(step)
+            pending.add(key)
+            queue.sort(key=lambda item: (-item.priority, item.depth, item.source))
             return True
 
         def run_step(step: RunwayStep) -> None:
@@ -809,6 +836,7 @@ class Orchestrator:
                     "target": step.target,
                     "reason": step.reason,
                     "source": step.source,
+                    "priority": step.priority,
                     "depth": step.depth,
                     "status": result.status,
                     "findings": len(result.findings or []),
@@ -818,7 +846,8 @@ class Orchestrator:
             if step.depth < max_depth:
                 for pivot in pivot_steps_for(result, step.depth, max_depth=max_depth):
                     if enqueue(pivot) and len(queue) > max_runs * 4:
-                        queue.pop()
+                        dropped = queue.pop()
+                        pending.discard(dropped.dedupe_key())
                         skipped.append(f"queue limit reached; skipped {pivot.module} on {pivot.target}")
             try:
                 self.db.set_case_status(case.name, result.status)
@@ -833,15 +862,71 @@ class Orchestrator:
                     and not interrupted
                     and (_time.monotonic() - start) < time_limit
                 ):
-                    run_step(queue.pop(0))
+                    step = queue.pop(0)
+                    pending.discard(step.dedupe_key())
+                    run_step(step)
                 if interrupted:
                     break
+                if len(executed) >= max_runs or (_time.monotonic() - start) >= time_limit:
+                    break
+
+                # Closure loop: re-analyze evidence and auto-queue high-confidence
+                # deterministic leads so the pass keeps digging without AI.
+                analysis_state = analyze_now()
+                queued_from_analysis = 0
+                candidates_for_ai: list[dict[str, Any]] = []
+                for candidate in analysis_state.get("candidate_steps") or []:
+                    mod = str(candidate.get("module", "") or "").strip().lower()
+                    target = str(candidate.get("target", "") or "").strip()
+                    if mod not in modules or not target:
+                        continue
+                    try:
+                        priority = int(candidate.get("priority", 50))
+                    except (TypeError, ValueError):
+                        priority = 50
+                    key = (mod, target.lower())
+                    if key in completed or key in pending:
+                        continue
+                    normalized = target if mod in {"dorks", "search"} else valid_target_for(mod, target)
+                    if not normalized:
+                        continue
+                    candidate_entry = {
+                        "module": mod,
+                        "target": normalized,
+                        "reason": str(candidate.get("reason", "") or "")[:200],
+                        "priority": priority,
+                    }
+                    candidates_for_ai.append(candidate_entry)
+                    if not ai_reasoning and priority >= 70 and queued_from_analysis < 4:
+                        step = RunwayStep(
+                            module=mod,
+                            target=normalized,
+                            reason=f"analysis: {candidate_entry['reason']}".strip(),
+                            depth=0,
+                            source="analysis",
+                            priority=priority,
+                        )
+                        if enqueue(step):
+                            queued_from_analysis += 1
+                if queued_from_analysis:
+                    continue
+
                 if not (
                     ai_reasoning
                     and ai_rounds < max_ai_rounds
                     and len(executed) < max_runs
                     and (_time.monotonic() - start) < time_limit
                 ):
+                    break
+                if not candidates_for_ai:
+                    suggestions_log.append(
+                        {
+                            "module": "",
+                            "target": "",
+                            "reason": "no deterministic candidate steps remain",
+                            "status": "none",
+                        }
+                    )
                     break
                 entities_now = self._case_entities(case.name)
                 try:
@@ -854,6 +939,7 @@ class Orchestrator:
                         requested_model=requested_model,
                         max_suggestions=max_ai_suggestions,
                         module_keys=sorted(modules.keys()),
+                        candidates=candidates_for_ai,
                         progress=progress,
                     )
                 except Exception as exc:  # noqa: BLE001
@@ -870,6 +956,7 @@ class Orchestrator:
                     )
                     break
                 evidence_text = "\n".join(str(row.get("val", "")) for row in entities_now)
+                evidence_text += "\n" + "\n".join(str(item.get("target", "")) for item in candidates_for_ai)
                 added = False
                 for suggestion in suggestions:
                     mod_raw = str(suggestion.get("module", ""))
@@ -890,9 +977,10 @@ class Orchestrator:
                         reason=f"AI suggestion: {suggestion.get('reason', '')}".strip(),
                         depth=0,
                         source="ai",
+                        priority=105,
                     )
                     key = step.dedupe_key()
-                    if key in completed or any(queued.dedupe_key() == key for queued in queue):
+                    if key in completed or key in pending:
                         suggestions_log.append({**suggestion, "status": "duplicate"})
                         continue
                     prompt = f"AI suggests step: {mod} on {target}"
@@ -912,7 +1000,7 @@ class Orchestrator:
                         }
                     )
                     if approved:
-                        queue.append(step)
+                        enqueue(step)
                         added = True
                 if not added:
                     break
@@ -922,13 +1010,18 @@ class Orchestrator:
 
         if queue:
             skipped.append(f"{len(queue)} planned step(s) not run (max_runs/time limit)")
+        analysis_state = analyze_now()
         summary = ModuleResult(key="runway", title="RUNWAY SUMMARY", target=seed_summary)
         summary.add_section("SEEDS", [f"- {seed}" for seed in clean_seeds])
+        for section_name, lines in (analysis_state.get("sections") or {}).items():
+            if lines:
+                summary.add_section(str(section_name), [str(line) for line in lines])
         summary.add_section(
             "STEPS EXECUTED",
             [
                 f"- {item['module']}({item['target']}) -> {item['status']} "
-                f"[{item['source']}, depth {item['depth']}, findings {item['findings']}, errors {item['errors']}]"
+                f"[{item['source']}, priority {item.get('priority', '')}, depth {item['depth']}, "
+                f"findings {item['findings']}, errors {item['errors']}]"
                 for item in executed
             ]
             or ["- none"],
@@ -949,14 +1042,20 @@ class Orchestrator:
         elif interrupted:
             summary.error("runway interrupted by operator")
         finished = utc_iso()
-        started = utc_iso()
+        summary.add_section(
+            "RUNWAY LIMITS",
+            [
+                f"max_runs={max_runs}; executed={len(executed)}; max_depth={max_depth}; "
+                f"time_limit={int(time_limit)}s; interrupted={interrupted}"
+            ],
+        )
         try:
             self.db.add_run(
                 case.name,
                 "runway",
                 seed_summary,
                 status=summary.status,
-                started_at=started,
+                started_at=run_started,
                 finished_at=finished,
                 error="\n".join(str(item) for item in summary.errors)[:2000],
                 result_json=summary.to_dict(),
@@ -979,7 +1078,21 @@ class Orchestrator:
         brief: Any = None
         ai_error = ""
         if ai:
-            brief, ai_error = self._synthesize(entities, results, requested_model=requested_model, progress=progress)
+            extra_docs: list[tuple[str, str]] = []
+            analysis_sections = analysis_state.get("sections") or {}
+            if analysis_sections:
+                analysis_lines: list[str] = []
+                for section_name, lines in analysis_sections.items():
+                    analysis_lines.append(f"## {section_name}")
+                    analysis_lines.extend(str(line) for line in (lines or []))
+                extra_docs.append(("Deterministic evidence analysis", "\n".join(analysis_lines)))
+            brief, ai_error = self._synthesize(
+                entities,
+                results,
+                requested_model=requested_model,
+                progress=progress,
+                extra_documents=extra_docs or None,
+            )
             if (
                 write_report
                 and brief is not None

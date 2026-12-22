@@ -163,32 +163,57 @@ class RunwayEngineTests(unittest.TestCase):
 
     def test_ai_reasoning_requires_approval(self):
         prompts = []
+        analysis_payload = {
+            "sections": {},
+            "hypotheses": [],
+            "gaps": [],
+            "candidate_steps": [
+                {"module": "email", "target": "user@example.com", "reason": "candidate", "priority": 50}
+            ],
+        }
 
         def deny(message):
             prompts.append(message)
             return False
 
-        with mock.patch(
-            "jihaz.ai.suggest_steps",
-            return_value=([{"module": "email", "target": "user@example.com", "reason": "pivot"}], ""),
+        with (
+            mock.patch("jihaz.analysis.analyze_evidence", return_value=analysis_payload),
+            mock.patch(
+                "jihaz.ai.suggest_steps",
+                return_value=([{"module": "email", "target": "user@example.com", "reason": "pivot"}], ""),
+            ),
         ):
             outcome = self._run(ai=False, ai_reasoning=True, max_ai_rounds=1, approver=deny)
         self.assertEqual(len(outcome["steps"]), 1)
         self.assertEqual(prompts and "AI suggests step: email on user@example.com" in prompts[0], True)
         self.assertEqual(outcome["ai_suggestions"][0]["status"], "declined")
 
-        with mock.patch(
-            "jihaz.ai.suggest_steps",
-            return_value=([{"module": "email", "target": "user@example.com", "reason": "pivot"}], ""),
+        with (
+            mock.patch("jihaz.analysis.analyze_evidence", return_value=analysis_payload),
+            mock.patch(
+                "jihaz.ai.suggest_steps",
+                return_value=([{"module": "email", "target": "user@example.com", "reason": "pivot"}], ""),
+            ),
         ):
             outcome = self._run(ai=False, ai_reasoning=True, max_ai_rounds=1, approver=lambda _m: True)
         self.assertEqual([s["module"] for s in outcome["steps"]], ["domain", "email"])
         self.assertEqual(outcome["ai_suggestions"][0]["status"], "approved")
 
     def test_ai_reasoning_rejects_unapproved_invalid(self):
-        with mock.patch(
-            "jihaz.ai.suggest_steps",
-            return_value=([{"module": "email", "target": "invented@example.org", "reason": "bad"}], ""),
+        analysis_payload = {
+            "sections": {},
+            "hypotheses": [],
+            "gaps": [],
+            "candidate_steps": [
+                {"module": "email", "target": "user@example.com", "reason": "candidate", "priority": 50}
+            ],
+        }
+        with (
+            mock.patch("jihaz.analysis.analyze_evidence", return_value=analysis_payload),
+            mock.patch(
+                "jihaz.ai.suggest_steps",
+                return_value=([{"module": "email", "target": "invented@example.org", "reason": "bad"}], ""),
+            ),
         ):
             outcome = self._run(ai=False, ai_reasoning=True, max_ai_rounds=1, approver=lambda _m: True)
         self.assertEqual([s["module"] for s in outcome["steps"]], ["domain"])

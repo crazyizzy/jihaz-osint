@@ -5,7 +5,7 @@ Entity-first pivoting map for the JIHĀZ v2 workstation. Confirm authorization b
 ## Domain
 `osint run domain example.com --authorized` — DNS (A/AAAA/MX/TXT/NS/CNAME/CAA/SOA), SPF/DMARC/DKIM,
 crt.sh subdomains/certs, RDAP registration, optional security.txt/robots (disable with `--option http_probe=false`),
-then `webarchive` for Wayback/Common Crawl/urlscan and `dorks` for manual search pivots.
+then `webarchive` for Wayback/Common Crawl/urlscan, `search` for DuckDuckGo/Bing result parsing, and `dorks` for query pivots.
 
 ## Email
 `osint run email user@example.com --authorized` — MX/SPF/DMARC (DoH), Gravatar, XposedOrNot (unverified),
