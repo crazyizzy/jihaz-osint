@@ -18,7 +18,7 @@ from jihaz.modules.base import ENTITY_TYPES, Finding, ModuleContext, ModuleResul
 REQUIRED_KEYS = {
     "username", "email", "headers", "phone", "github", "telegram",
     "domain", "ip", "webarchive", "darkweb",
-    "crypto", "geoint", "filemeta", "image", "roblox",
+    "crypto", "geoint", "filemeta", "image", "roblox", "dorks",
 }
 
 
@@ -67,6 +67,7 @@ class RegistryTests(unittest.TestCase):
             "webarchive": ("infrastructure", 30), "darkweb": ("infrastructure", 40),
             "crypto": ("specialized", 10), "geoint": ("specialized", 20),
             "filemeta": ("specialized", 30), "image": ("specialized", 40),
+            "dorks": ("specialized", 50),
         }
         for key, (category, order) in expected.items():
             with self.subTest(key=key):

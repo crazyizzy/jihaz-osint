@@ -114,7 +114,7 @@ if command -v ollama >/dev/null 2>&1; then
     else
         say "    [--] legacy model ${LEGACY_MODEL} not found (optional)"
     fi
-    say "    AI briefs are opt-in (--ai in the CLI or [Z] in the TUI); no model was downloaded."
+    say "    AI briefs run automatically on module runs (--no-ai disables; [Z] re-runs in TUI); no model was downloaded."
 else
     say "    [--] ollama not found — AI briefs stay disabled. Optional: install Ollama, then run"
     say "         'ollama pull ${DEFAULT_MODEL}' (preferred) or the legacy 'ollama pull hf.co/crazyizzy/jihaz-1b'."

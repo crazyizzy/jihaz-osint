@@ -11,9 +11,9 @@ No cloud API keys are required; optional providers activate only when you config
 
 ## What's new in v2
 
-- Rebuilt as a modular Python package (`jihaz/`) with 15 capability modules and an auto-discovery registry.
-- **15 modules**: `username`, `email`, `headers`, `phone`, `github`, `telegram`, `roblox`, `domain`, `ip`,
-  `webarchive`, `darkweb`, `crypto`, `geoint`, `filemeta`, `image`.
+- Rebuilt as a modular Python package (`jihaz/`) with 16 capability modules and an auto-discovery registry.
+- **16 modules**: `username`, `email`, `headers`, `phone`, `github`, `telegram`, `roblox`, `domain`, `ip`,
+  `webarchive`, `darkweb`, `crypto`, `geoint`, `filemeta`, `image`, `dorks`.
 - **Safety hardening**: authorization confirmation gate, strict HTTPS, real Tor kill-switch (no silent
   clearnet fallback), verified Tor state, path-safe case names, HTML/JS-escaped reports, formula-safe CSV,
   no `shell=True`, no raw scraped markup in terminal output.
@@ -43,6 +43,7 @@ No cloud API keys are required; optional providers activate only when you config
 | `geoint` | specialized | ICAO24 / tail / MMSI / `lat,lon` | OpenSky ADS-B snapshot, Nominatim reverse geocode, OSINT pivot links |
 | `filemeta` | specialized | local file | MD5/SHA-1/SHA-256/BLAKE2b, magic-byte type, exiftool metadata + GPS, optional VT hash |
 | `image` | specialized | image URL | Correctly encoded reverse-image pivots (Lens, Yandex, TinEye, Bing, SauceNAO) |
+| `dorks` | specialized | domain / email / username / IP / URL / keyword | Google/Bing/DuckDuckGo dork queries and encoded search links (generated, never fetched) |
 
 ## Install
 
@@ -73,7 +74,9 @@ osint run domain example.com --authorized           # write a case + HTML dossie
 osint run email user@example.com --authorized --json  # machine-readable output
 osint run roblox Roblox --authorized --option include_presence=false
 osint run filemeta /path/to/image.jpg --authorized
-osint run domain example.com --authorized --ai --model huihui_ai/qwen2.5-abliterate:0.5b
+osint run domain example.com --authorized --model huihui_ai/qwen2.5-abliterate:0.5b
+osint run domain example.com --authorized --no-ai   # skip AI synthesis
+osint run dorks example.com --authorized --json
 osint external holehe user@example.com --authorized # optional engine wrapper
 osint external bbot example.com --authorized --option preset=subdomain-enum
 osint ai <case-name> --model <ollama-tag>           # synthesize a brief for a stored case
@@ -108,8 +111,9 @@ case archive (open dossier, export, delete, wipe-all), intel DB search, AI brief
 
 ## AI briefs
 
-AI synthesis is **opt-in** (CLI `--ai`, TUI `[Z]`, or `osint ai <case>` after an `--ai` run or via the cases menu).
-It uses a local Ollama host (`http://127.0.0.1:11434` by default) and never routes model calls through Tor.
+AI synthesis runs automatically on every module run (`osint run` and TUI module runs) using the local Ollama
+host (`http://127.0.0.1:11434` by default); it never routes model calls through Tor. Disable it per run with
+`--no-ai` or globally with `ai.enabled = false`; `osint ai <case>` and TUI `[Z]` re-run it manually.
 
 - Deterministic pre-filter: only stored entities and module result sections are supplied (raw module `raw`
   payloads and run JSON are excluded); secret-like values are redacted.
@@ -163,6 +167,12 @@ num_ctx = 8192
 timeout = 180
 grounding_check = true
 ```
+
+## Cheatsheets & audits
+
+- [Google Dorking Cheat Sheet](docs/cheatsheets/google-dorking.md)
+- [OSINT Workflow Cheat Sheet](docs/cheatsheets/osint-workflow.md)
+- [AdvPhishing static audit](docs/repo_audit_advphishing.md) — flagged as a credential-phishing kit; not integrated.
 
 Environment overrides include `JIHAZ_BASE_DIR`, `JIHAZ_TOR`, `JIHAZ_TOR_HOST`, `JIHAZ_TOR_PORT`,
 `JIHAZ_RATE_LIMIT`, `JIHAZ_AI_MODEL`, `JIHAZ_AI_HOST`, `JIHAZ_AI_DISABLED`, and the token variables

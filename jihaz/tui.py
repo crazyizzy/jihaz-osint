@@ -543,7 +543,7 @@ class JihazTUI:
                 authorized=authorized,
                 assume_yes=authorized,
                 interaction="tui",
-                ai=False,
+                ai=True,
                 write_report=True,
             )
         except (ScopeNotConfirmed, PathSafetyError, TorUnavailable, ValueError, OrchestratorError) as exc:

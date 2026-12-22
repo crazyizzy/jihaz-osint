@@ -237,7 +237,7 @@ class CliTests(unittest.TestCase):
             "crypto", "geoint", "filemeta", "image", "roblox",
         }
         self.assertTrue(expected.issubset(keys), expected - keys)
-        self.assertEqual(len(payload), 15)
+        self.assertEqual(len(payload), 16)
         for item in payload:
             self.assertEqual(set(item), {
                 "key", "name", "category", "description", "target_label",
