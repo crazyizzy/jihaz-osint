@@ -26,6 +26,7 @@ optional AbuseIPDB/VirusTotal keys. Pivot to `domain` on hostnames and `crypto` 
 `crypto <address>` for BTC/ETH ledgers.
 
 ## Case hygiene
+- Guided pass: `osint runway <seed...> --authorized` (bounded pivots, one case; `--dry-run` previews the plan).
 - Every run writes `~/osint_cases/<module>_<target>_<timestamp>/DOSSIER.html` and records entities in `intel.db`.
 - Search: `osint db search "8.8.8.8"`; list/export/delete: `osint cases ...`; graph: `osint graph`.
 - `osint run repo ...` is not a built-in module today; review/audit repositories outside the tool before adopting them.

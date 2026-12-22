@@ -71,6 +71,8 @@ external tools under Tor), and Ollama for AI briefs.
 osint modules                                       # list modules and options
 osint tools                                         # external engine availability
 osint run domain example.com --authorized           # write a case + HTML dossier
+osint runway example.com @alice --authorized        # guided passive pass with bounded pivots
+osint runway example.com --dry-run                  # show the plan without running
 osint run email user@example.com --authorized --json  # machine-readable output
 osint run roblox Roblox --authorized --option include_presence=false
 osint run filemeta /path/to/image.jpg --authorized
@@ -94,6 +96,20 @@ osint tor status | start | stop
 
 The HUD/TUI (`osint` with no subcommand) exposes the same modules plus external engines, Tor menu, graph,
 case archive (open dossier, export, delete, wipe-all), intel DB search, AI briefs and SpiderFoot.
+
+## Runway (guided passive pass)
+
+`osint runway` takes what you already know (or prompts with a seed form in an interactive terminal) and
+plans a bounded passive pass: initial modules by seed type, automatic pivots from findings, one case folder,
+one dossier, and one AI brief at the end.
+
+- Defaults: max 12 module runs, pivot depth 2, 300s wall-clock limit; dedupe/completed steps and a queue cap.
+- Only passive internal modules run automatically; external engines stay explicit and opt-in.
+- `--max-runs`, `--max-depth`, `--time-limit`, `--no-report`, `--no-ai`, `--model`, `--case-name` and `--tor` are supported.
+- `--ai-reasoning` (interactive only) asks the local model for extra next steps from current evidence. Every
+  suggestion is validated against the module registry, allowed target type, and existing evidence, then
+  requires explicit `Y` approval before it runs; declined/invalid suggestions are logged in the dossier.
+- TUI: `[R] RUNWAY` opens the seed form and the optional AI-reasoning toggle.
 
 ## Authorization & operational security
 

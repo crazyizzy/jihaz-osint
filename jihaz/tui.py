@@ -36,6 +36,7 @@ from .net import HttpError, TorUnavailable
 from .orchestrator import Orchestrator, OrchestratorError
 from .scope import confirm_scope
 from .util import PathSafetyError, safe_join, strip_ansi, truncate
+from .runway import collect_seed_form
 
 CRIMSON = "bold #a855f7"
 ARTERIAL = "#581c87"
@@ -52,6 +53,7 @@ ACTIONS: dict[str, str] = {
     "z": "ai",
     "f": "spiderfoot",
     "e": "external",
+    "r": "runway",
     "0": "exit",
     "q": "exit",
 }
@@ -68,6 +70,7 @@ ACTION_ALIASES: dict[str, str] = {
     "spiderfoot": "spiderfoot",
     "external": "external",
     "engines": "external",
+    "runway": "runway",
     "exit": "exit",
     "quit": "exit",
 }
@@ -268,6 +271,8 @@ class JihazTUI:
         line3 = Text()
         line3.append(" [E] ", style=CRIMSON)
         line3.append("EXTERNAL ENGINES   ", style=WHITE)
+        line3.append("[R] ", style=CRIMSON)
+        line3.append("RUNWAY   ", style=WHITE)
         line3.append("[0] ", style=CRIMSON)
         line3.append("EXIT", style=WHITE)
         line3.append("   [SPACE] PAUSE STREAM", style=STEEL)
@@ -449,6 +454,8 @@ class JihazTUI:
             self._spiderfoot()
         elif choice == "external":
             self._external_menu()
+        elif choice == "runway":
+            self._runway()
         elif choice.startswith("module:"):
             module = self._module_for_key(choice.split(":", 1)[1])
             if module is not None:
@@ -505,6 +512,85 @@ class JihazTUI:
             self.console.print(Text(f"[!] intel DB error :: {safe_text(stats['error'], 300)}", style=ALERT))
 
     # -- actions ----------------------------------------------------------------
+    def _runway(self) -> None:
+        self._section_title("RUNWAY :: GUIDED PASSIVE SCAN")
+        self.console.print(Text("Fill in the information you have; leave fields blank to skip.", style=STEEL))
+        seeds = collect_seed_form(lambda prompt: self._ask(prompt))
+        seeds = [seed for seed in seeds if seed and seed.strip()]
+        if not seeds:
+            self.console.print(Text("cancelled: no seeds entered.", style=STEEL))
+            return
+        self.console.print(Text("SEEDS :: " + ", ".join(safe_text(seed) for seed in seeds), style=WHITE))
+        ai_reasoning = False
+        if not self.config.ai.enabled:
+            self.console.print(Text("[!] AI is disabled in config; final brief and AI reasoning unavailable.", style=ALERT))
+        else:
+            ai_reasoning = self._confirm(
+                "Enable AI reasoning suggestions (each suggestion requires Y approval)?", default=False
+            )
+        authorized = False
+        if self.config.require_scope_confirmation:
+            if not confirm_scope(", ".join(seeds)[:200], module="runway", console=self.console):
+                self.console.print(Text("Authorization not confirmed — run cancelled.", style=ALERT))
+                return
+            authorized = True
+
+        def approve(message: str) -> bool:
+            answer = self._ask(message + " [y/N]") or ""
+            return answer.strip().lower() in {"y", "yes"}
+
+        def progress(message: str) -> None:
+            self.console.print(Text(f"  [*] {safe_text(message)}", style=STEEL))
+
+        try:
+            outcome = self.orch.run_runway(
+                seeds,
+                authorized=authorized,
+                assume_yes=authorized,
+                interaction="tui",
+                ai=bool(self.config.ai.enabled),
+                ai_reasoning=ai_reasoning,
+                approver=approve if ai_reasoning else None,
+                progress=progress,
+            )
+        except (ScopeNotConfirmed, PathSafetyError, TorUnavailable, ValueError, OrchestratorError) as exc:
+            self.console.print(Text(f"[!] {safe_text(exc, 400)}", style=ALERT))
+            return
+        case = outcome.get("case") or {}
+        self.console.print(
+            Text(f"CASE :: {safe_text(case.get('name', ''))}   {safe_text(case.get('path', ''))}", style=WHITE)
+        )
+        steps = outcome.get("steps") or []
+        if steps:
+            table = Table(box=SQUARE, border_style=ARTERIAL)
+            for column in ("MODULE", "TARGET", "STATUS", "DEPTH", "FINDINGS"):
+                table.add_column(column, overflow="fold")
+            for step in steps:
+                table.add_row(
+                    Text(safe_text(step.get("module", ""), 20)),
+                    Text(safe_text(step.get("target", ""), 40)),
+                    Text(safe_text(step.get("status", ""), 12)),
+                    Text(str(step.get("depth", ""))),
+                    Text(str(step.get("findings", ""))),
+                )
+            self.console.print(table)
+        for line in outcome.get("skipped") or []:
+            self.console.print(Text(f"[!] {safe_text(line, 300)}", style=ALERT))
+        for item in outcome.get("ai_suggestions") or []:
+            self.console.print(
+                Text(
+                    f"AI STEP {safe_text(item.get('status', ''))} :: {safe_text(item.get('module', ''))} "
+                    f"{safe_text(item.get('target', ''))}",
+                    style=STEEL,
+                )
+            )
+        if outcome.get("dossier_path"):
+            self.console.print(Text(f"[✓] DOSSIER :: {outcome['dossier_path']}", style=WHITE))
+        elif outcome.get("dossier_error"):
+            self.console.print(Text(f"[!] DOSSIER NOT WRITTEN :: {safe_text(outcome['dossier_error'], 300)}", style=ALERT))
+        if outcome.get("brief") is not None:
+            print_ai_outcome(self.console, outcome)
+
     def _run_module(self, module: Any) -> None:
         self._section_title(f"MODULE :: {getattr(module, 'name', '')} [{getattr(module, 'key', '')}]")
         label = safe_text(getattr(module, "target_label", "TARGET") or "TARGET")

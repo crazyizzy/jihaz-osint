@@ -1,6 +1,6 @@
 """Command line interface for JIHĀZ (``python -m jihaz`` / ``osint`` / ``jihaz``).
 
-Subcommands: run, modules, cases (list/show/delete/wipe/export), db
+Subcommands: run, runway, modules, cases (list/show/delete/wipe/export), db
 (search/stats), ai, graph, tor (status/start/stop), tools, external, version.
 With no subcommand the interactive rich TUI starts.
 
@@ -29,6 +29,7 @@ from .net import HttpClient, HttpError, TorUnavailable
 from .orchestrator import Orchestrator, OrchestratorError
 from .scope import ScopeNotConfirmed
 from .util import PathSafetyError, strip_ansi, truncate
+from .runway import collect_seed_form
 
 CRIMSON = "bold #a855f7"
 ARTERIAL = "#581c87"
@@ -386,6 +387,138 @@ def _cmd_run(args: argparse.Namespace) -> int:
     else:
         print_run_outcome(console, outcome, title="MODULE RUN COMPLETE")
     return 1 if getattr(outcome["result"], "status", "") == "failed" else 0
+
+
+def runway_payload(outcome: dict[str, Any]) -> dict[str, Any]:
+    """Machine-readable payload for a runway run."""
+    results = outcome.get("results") or []
+    serialized = [r.to_dict() if hasattr(r, "to_dict") else r for r in results]
+    return {
+        "case": outcome.get("case"),
+        "seeds": outcome.get("seeds", []),
+        "steps": outcome.get("steps", []),
+        "results": serialized,
+        "entities": outcome.get("entities", []),
+        "runs": outcome.get("runs", []),
+        "dossier_path": outcome.get("dossier_path"),
+        "brief": brief_to_dict(outcome.get("brief")),
+        "inserted": outcome.get("inserted", 0),
+        "ai_suggestions": outcome.get("ai_suggestions", []),
+        "skipped": outcome.get("skipped", []),
+    }
+
+
+def print_runway_outcome(console: Console, outcome: dict[str, Any]) -> None:
+    """Render a runway outcome safely."""
+    case = outcome.get("case") or {}
+    console.rule("RUNWAY COMPLETE", style=CRIMSON)
+    console.print(Text(f"CASE :: {safe_text(case.get('name', ''))}   {safe_text(case.get('path', ''))}", style=WHITE))
+    steps = outcome.get("steps") or []
+    if steps:
+        _print_table(
+            console,
+            ["MODULE", "TARGET", "STATUS", "DEPTH", "SOURCE", "FINDINGS"],
+            [[s.get("module", ""), s.get("target", ""), s.get("status", ""), s.get("depth", ""), s.get("source", ""), s.get("findings", "")] for s in steps],
+            title="RUNWAY STEPS",
+        )
+    for line in outcome.get("skipped") or []:
+        console.print(Text(f"[!] {safe_text(line, 300)}", style=ALERT))
+    for item in outcome.get("ai_suggestions") or []:
+        console.print(
+            Text(
+                f"AI STEP {safe_text(item.get('status', ''))} :: {safe_text(item.get('module', ''))} "
+                f"{safe_text(item.get('target', ''))} — {safe_text(item.get('reason', ''), 200)}",
+                style=STEEL,
+            )
+        )
+    if outcome.get("dossier_path"):
+        console.print(Text(f"[✓] DOSSIER :: {outcome['dossier_path']}", style=WHITE))
+    elif outcome.get("dossier_error"):
+        console.print(Text(f"[!] DOSSIER NOT WRITTEN :: {safe_text(outcome['dossier_error'], 300)}", style=ALERT))
+    if outcome.get("brief") is not None:
+        print_ai_outcome(console, outcome)
+
+
+def _cmd_runway(args: argparse.Namespace) -> int:
+    json_mode = bool(args.json)
+    config = load_config(_config_path(args))
+    if args.tor:
+        config.tor_enabled = True
+    if args.ai_reasoning and (json_mode or not sys.stdin.isatty()):
+        return _fail("--ai-reasoning requires an interactive terminal (each suggestion is approved with Y)", code=2)
+    seeds = [safe_text(s) for s in (args.seeds or []) if str(s).strip()]
+    if not seeds:
+        if json_mode or not sys.stdin.isatty():
+            return _fail("runway requires at least one seed (or run interactively for the form)", code=2)
+        console = Console()
+        console.print(Panel(Text("Fill in the information you have; leave fields blank to skip."), title=Text("RUNWAY SEED FORM", style=CRIMSON), border_style="#a855f7"))
+        seeds = collect_seed_form(lambda prompt: input(f"{prompt}: ").strip())
+        if not seeds:
+            return _fail("no seeds entered", code=2)
+    try:
+        orch, console = _make_orchestrator(config, json_mode=json_mode)
+    except (ValueError, OrchestratorError) as exc:
+        return _fail(str(exc), code=2 if isinstance(exc, ValueError) else 1)
+    try:
+        _discovery_warning(console, json_mode=json_mode)
+        if args.dry_run:
+            plan = orch.plan_runway(seeds, max_depth=args.max_depth)
+            if json_mode:
+                _emit_json({"seeds": seeds, "steps": plan})
+            else:
+                _print_table(
+                    console,
+                    ["MODULE", "TARGET", "REASON", "DEPTH", "SOURCE"],
+                    [[p["module"], p["target"], p["reason"], p["depth"], p["source"]] for p in plan],
+                    title="RUNWAY PLAN (dry run — nothing executed)",
+                )
+            return 0
+        if args.tor:
+            orch.start_tor()
+
+        def approve(message: str) -> bool:
+            try:
+                answer = input(f"\n{message} [y/N]: ")
+            except (EOFError, KeyboardInterrupt):
+                return False
+            return answer.strip().lower() in {"y", "yes"}
+
+        def progress(message: str) -> None:
+            line = f"[*] {safe_text(message)}"
+            if json_mode:
+                print(line, file=sys.stderr)
+            else:
+                console.print(Text(line, style=STEEL))
+
+        outcome = orch.run_runway(
+            seeds,
+            authorized=bool(args.authorized),
+            assume_yes=bool(args.authorized),
+            interaction="json" if json_mode else "cli",
+            max_runs=args.max_runs,
+            max_depth=args.max_depth,
+            time_limit=args.time_limit,
+            ai=bool(args.ai),
+            ai_reasoning=bool(args.ai_reasoning),
+            max_ai_rounds=args.ai_rounds,
+            max_ai_suggestions=args.ai_suggestions,
+            requested_model=args.model,
+            write_report=not args.no_report,
+            case_name=args.case_name,
+            approver=approve if args.ai_reasoning else None,
+            progress=progress,
+        )
+    except (ScopeNotConfirmed, PathSafetyError, TorUnavailable, ValueError) as exc:
+        return _fail(str(exc), code=2)
+    except OrchestratorError as exc:
+        return _fail(str(exc), code=1)
+    finally:
+        orch.close()
+    if json_mode:
+        _emit_json(runway_payload(outcome))
+    else:
+        print_runway_outcome(console, outcome)
+    return 1 if str((outcome.get("case") or {}).get("status", "")) == "failed" else 0
 
 
 # -- modules --------------------------------------------------------------------
@@ -983,6 +1116,27 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--tor", action="store_true", help="route traffic through Tor (verified, no fallback)")
     run_p.add_argument("--case-name", default=None, metavar="NAME", help="use an explicit case name")
     run_p.set_defaults(handler=_cmd_run)
+
+    # runway
+    runway_p = sub.add_parser("runway", help="guided passive OSINT pass with bounded automatic pivots")
+    _add_config_option(runway_p)
+    runway_p.add_argument("seeds", nargs="*", help="one or more seed values (omit for interactive seed form)")
+    runway_p.add_argument("--authorized", action="store_true", help="confirm authorization for these seeds")
+    runway_p.add_argument("--json", action="store_true", help="print pure JSON (no prompts)")
+    runway_p.add_argument("--no-report", action="store_true", help="do not write the HTML dossier")
+    runway_p.add_argument("--ai", dest="ai", action="store_true", default=True, help="synthesize one AI brief at the end (default)")
+    runway_p.add_argument("--no-ai", dest="ai", action="store_false", help="skip the final AI brief")
+    runway_p.add_argument("--ai-reasoning", action="store_true", help="propose extra steps with AI; each requires Y approval (interactive only)")
+    runway_p.add_argument("--ai-rounds", type=int, default=2, help="maximum AI reasoning rounds (default 2)")
+    runway_p.add_argument("--ai-suggestions", type=int, default=4, help="maximum AI suggestions per round (default 4)")
+    runway_p.add_argument("--max-runs", type=int, default=12, help="maximum module runs, 1-50 (default 12)")
+    runway_p.add_argument("--max-depth", type=int, default=2, help="maximum automatic pivot depth, 0-5 (default 2)")
+    runway_p.add_argument("--time-limit", type=float, default=300.0, help="wall-clock limit in seconds (default 300)")
+    runway_p.add_argument("--dry-run", action="store_true", help="show the initial plan without running anything")
+    runway_p.add_argument("--model", default=None, help="AI model (default: preferred/auto)")
+    runway_p.add_argument("--tor", action="store_true", help="route traffic through Tor (verified, no fallback)")
+    runway_p.add_argument("--case-name", default=None, metavar="NAME", help="use an explicit case name")
+    runway_p.set_defaults(handler=_cmd_runway)
 
     # modules
     modules_p = sub.add_parser("modules", help="list discovered OSINT modules")
