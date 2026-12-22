@@ -444,8 +444,7 @@ def _cmd_runway(args: argparse.Namespace) -> int:
     config = load_config(_config_path(args))
     if args.tor:
         config.tor_enabled = True
-    if args.ai_reasoning and (json_mode or not sys.stdin.isatty()):
-        return _fail("--ai-reasoning requires an interactive terminal (each suggestion is approved with Y)", code=2)
+    ai_reasoning = bool(args.ai_reasoning) and not json_mode and sys.stdin.isatty()
     seeds = [safe_text(s) for s in (args.seeds or []) if str(s).strip()]
     if not seeds:
         if json_mode or not sys.stdin.isatty():
@@ -499,13 +498,13 @@ def _cmd_runway(args: argparse.Namespace) -> int:
             max_depth=args.max_depth,
             time_limit=args.time_limit,
             ai=bool(args.ai),
-            ai_reasoning=bool(args.ai_reasoning),
+            ai_reasoning=ai_reasoning,
             max_ai_rounds=args.ai_rounds,
             max_ai_suggestions=args.ai_suggestions,
             requested_model=args.model,
             write_report=not args.no_report,
             case_name=args.case_name,
-            approver=approve if args.ai_reasoning else None,
+            approver=approve if ai_reasoning else None,
             progress=progress,
         )
     except (ScopeNotConfirmed, PathSafetyError, TorUnavailable, ValueError) as exc:
@@ -1126,12 +1125,13 @@ def build_parser() -> argparse.ArgumentParser:
     runway_p.add_argument("--no-report", action="store_true", help="do not write the HTML dossier")
     runway_p.add_argument("--ai", dest="ai", action="store_true", default=True, help="synthesize one AI brief at the end (default)")
     runway_p.add_argument("--no-ai", dest="ai", action="store_false", help="skip the final AI brief")
-    runway_p.add_argument("--ai-reasoning", action="store_true", help="propose extra steps with AI; each requires Y approval (interactive only)")
-    runway_p.add_argument("--ai-rounds", type=int, default=3, help="maximum AI reasoning rounds (default 3)")
-    runway_p.add_argument("--ai-suggestions", type=int, default=5, help="maximum AI suggestions per round (default 5)")
-    runway_p.add_argument("--max-runs", type=int, default=16, help="maximum module runs, 1-50 (default 16)")
-    runway_p.add_argument("--max-depth", type=int, default=3, help="maximum automatic pivot depth, 0-5 (default 3)")
-    runway_p.add_argument("--time-limit", type=float, default=480.0, help="wall-clock limit in seconds (default 480)")
+    runway_p.add_argument("--ai-reasoning", dest="ai_reasoning", action="store_true", default=True, help="propose extra steps with AI; each requires Y approval (default; interactive only)")
+    runway_p.add_argument("--no-ai-reasoning", dest="ai_reasoning", action="store_false", help="disable AI reasoning step suggestions")
+    runway_p.add_argument("--ai-rounds", type=int, default=4, help="maximum AI reasoning rounds (default 4)")
+    runway_p.add_argument("--ai-suggestions", type=int, default=6, help="maximum AI suggestions per round (default 6)")
+    runway_p.add_argument("--max-runs", type=int, default=30, help="maximum module runs, 1-50 (default 30)")
+    runway_p.add_argument("--max-depth", type=int, default=4, help="maximum automatic pivot depth, 0-5 (default 4)")
+    runway_p.add_argument("--time-limit", type=float, default=1200.0, help="wall-clock limit in seconds (default 1200)")
     runway_p.add_argument("--dry-run", action="store_true", help="show the initial plan without running anything")
     runway_p.add_argument("--model", default=None, help="AI model (default: preferred/auto)")
     runway_p.add_argument("--tor", action="store_true", help="route traffic through Tor (verified, no fallback)")

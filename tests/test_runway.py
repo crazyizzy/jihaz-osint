@@ -219,6 +219,41 @@ class RunwayEngineTests(unittest.TestCase):
         self.assertEqual([s["module"] for s in outcome["steps"]], ["domain"])
         self.assertEqual(outcome["ai_suggestions"][0]["status"], "rejected-invalid")
 
+    def test_ai_reasoning_can_propose_approved_external_engine(self):
+        from jihaz import external
+        from jihaz.modules.base import Finding
+
+        ext_result = external.ExternalResult(
+            tool="holehe",
+            target="user@example.com",
+            status="ok",
+            findings=[Finding("note", "registered on example", "holehe", confidence="medium")],
+        )
+        analysis_payload = {"sections": {}, "hypotheses": [], "gaps": [], "candidate_steps": []}
+        tools_payload = [
+            {
+                "name": "holehe",
+                "label": "Holehe",
+                "available": True,
+                "interactive": False,
+                "target_label": "EMAIL",
+                "description": "fake holehe",
+            }
+        ]
+        with (
+            mock.patch("jihaz.analysis.analyze_evidence", return_value=analysis_payload),
+            mock.patch("jihaz.external.available_tools", return_value=tools_payload),
+            mock.patch("jihaz.external.preflight_tool", return_value="/bin/holehe"),
+            mock.patch("jihaz.external.run_external_tool", return_value=ext_result),
+            mock.patch(
+                "jihaz.ai.suggest_steps",
+                return_value=([{"module": "holehe", "target": "user@example.com", "reason": "external"}], ""),
+            ),
+        ):
+            outcome = self._run(ai=False, ai_reasoning=True, max_ai_rounds=1, approver=lambda _m: True)
+        self.assertEqual([s["module"] for s in outcome["steps"]], ["domain", "holehe"])
+        self.assertEqual(outcome["ai_suggestions"][0]["status"], "approved")
+
 
 if __name__ == "__main__":
     unittest.main()

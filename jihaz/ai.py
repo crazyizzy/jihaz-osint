@@ -87,6 +87,21 @@ _NOTES_BEGIN = "<<<NOTES_BEGIN>>>"
 _NOTES_END = "<<<NOTES_END>>>"
 _MAP_NUM_PREDICT = 512
 _BRIEF_NUM_PREDICT = 900
+_DEEPSEEK_MODELS = ("deepseek-chat", "deepseek-reasoner")
+
+
+def _deepseek_key(ai: Any) -> str:
+    return str(getattr(ai, "deepseek_api_key", None) or "").strip()
+
+
+def _deepseek_base(ai: Any) -> str:
+    base = str(getattr(ai, "deepseek_base_url", "https://api.deepseek.com") or "https://api.deepseek.com")
+    return base.rstrip("/")
+
+
+def _is_deepseek_model(model: Any) -> bool:
+    name = str(model or "").strip().lower()
+    return name.startswith("deepseek")
 
 # Conservative identifier patterns used by the deterministic grounding guard.
 _URL_TOKEN_RE = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
@@ -158,6 +173,13 @@ class _GenerateError(RuntimeError):
 def _ai_config(config: Any) -> Any:
     """Return the ``AIConfig`` section (or ``config`` itself when passed directly)."""
     ai = getattr(config, "ai", None)
+    if ai is not None:
+        key = getattr(config, "deepseek_api_key", None)
+        if key and not getattr(ai, "deepseek_api_key", None):
+            try:
+                ai.deepseek_api_key = key
+            except Exception:  # noqa: BLE001
+                pass
     return ai if ai is not None else config
 
 
@@ -789,45 +811,50 @@ def _body_text(raw: bytes | str) -> str:
 
 
 def available_models(config: Any) -> list[str]:
-    """Return model names from ``GET {ai.host}/api/tags``.
-
-    Raises a clear :class:`RuntimeError` when Ollama is unreachable or returns
-    an invalid response.  No Tor/proxy routing is performed.
-    """
+    """Return local Ollama tags plus DeepSeek model names when a key is configured."""
     ai = _ai_config(config)
+    names: list[str] = []
+    ollama_error: Exception | None = None
     try:
         base = _base_url(ai)
-    except RuntimeError:
-        raise
-    url = base + "/api/tags"
-    timeout = min(_TAGS_TIMEOUT, _timeout(ai, _TAGS_TIMEOUT))
-    request = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
-    try:
-        response = urllib.request.urlopen(request, timeout=timeout)
-        raw = _read_and_close(response)
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"Ollama returned HTTP {exc.code} for {url}") from exc
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        reason = getattr(exc, "reason", exc)
-        raise RuntimeError(
-            f"Ollama is unreachable at {base} ({reason}); is `ollama serve` running?"
-        ) from exc
-    try:
-        data = json.loads(_body_text(raw))
-    except ValueError as exc:
-        raise RuntimeError(f"Ollama returned invalid JSON from {url}") from exc
-    if not isinstance(data, dict):
-        raise RuntimeError(f"Ollama returned an unexpected /api/tags payload from {url}")
-    models = data.get("models") or []
-    if not isinstance(models, list):
-        raise RuntimeError(f"Ollama returned an unexpected 'models' value from {url}")
-    names: list[str] = []
-    for item in models:
-        if not isinstance(item, Mapping):
-            continue
-        name = item.get("name") or item.get("model")
-        if isinstance(name, str) and name.strip():
-            names.append(name.strip())
+        url = base + "/api/tags"
+        timeout = min(_TAGS_TIMEOUT, _timeout(ai, _TAGS_TIMEOUT))
+        request = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+        try:
+            response = urllib.request.urlopen(request, timeout=timeout)
+            raw = _read_and_close(response)
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"Ollama returned HTTP {exc.code} for {url}") from exc
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise RuntimeError(
+                f"Ollama is unreachable at {base} ({reason}); is `ollama serve` running?"
+            ) from exc
+        try:
+            data = json.loads(_body_text(raw))
+        except ValueError as exc:
+            raise RuntimeError(f"Ollama returned invalid JSON from {url}") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError(f"Ollama returned an unexpected /api/tags payload from {url}")
+        models = data.get("models") or []
+        if not isinstance(models, list):
+            raise RuntimeError(f"Ollama returned an unexpected 'models' value from {url}")
+        for item in models:
+            if not isinstance(item, Mapping):
+                continue
+            name = item.get("name") or item.get("model")
+            if isinstance(name, str) and name.strip() and name.strip() not in names:
+                names.append(name.strip())
+    except Exception as exc:  # noqa: BLE001 - DeepSeek may still be available
+        ollama_error = exc
+    if _deepseek_key(ai):
+        for model in _DEEPSEEK_MODELS:
+            if model not in names:
+                names.append(model)
+    if names:
+        return names
+    if ollama_error is not None:
+        raise ollama_error
     return names
 
 
@@ -843,6 +870,9 @@ def choose_model(config: Any, available: Sequence[str] | None, requested: str | 
     if not names:
         return None
     preferred = [str(name) for name in (getattr(ai, "preferred_models", None) or []) if str(name).strip()]
+    if _deepseek_key(ai):
+        deepseek_pref = [model for model in _DEEPSEEK_MODELS if model in names]
+        preferred = deepseek_pref + [model for model in preferred if model not in deepseek_pref]
     wanted = str(requested).strip() if requested else None
     chosen = resolve_model(wanted, names, preferred)
     return chosen or None
@@ -1226,6 +1256,8 @@ def _generate(ai: Any, model: str, prompt: str, timeout: float,
     the output hit the ``num_predict`` cap.  HTTP/JSON/model errors still raise
     :class:`_GenerateError`, which synthesize converts to an error brief.
     """
+    if _is_deepseek_model(model):
+        return _generate_deepseek(ai, model, prompt, timeout, num_predict)
     url = _base_url(ai) + "/api/generate"
     payload = {
         "model": model,
@@ -1274,6 +1306,68 @@ def _generate(ai: Any, model: str, prompt: str, timeout: float,
     done_reason = _one_line(data.get("done_reason") or "")
     if not done_reason and data.get("done") is True:
         done_reason = "stop"
+    return _clean_model_output(text), done_reason
+
+
+def _generate_deepseek(ai: Any, model: str, prompt: str, timeout: float,
+                       num_predict: int = _BRIEF_NUM_PREDICT) -> tuple[str, str]:
+    """Call DeepSeek's OpenAI-compatible chat completion API once."""
+    key = _deepseek_key(ai)
+    if not key:
+        raise _GenerateError(
+            f"DeepSeek model {model!r} requires a DeepSeek API token "
+            "(set deepseek_api_key / DEEPSEEK_API_KEY)"
+        )
+    url = _deepseek_base(ai) + "/chat/completions"
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.0,
+        "max_tokens": max(16, int(num_predict)),
+        "stream": False,
+    }
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {key}",
+        },
+        method="POST",
+    )
+    try:
+        response = urllib.request.urlopen(request, timeout=timeout)
+        raw = _read_and_close(response)
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = _one_line(_body_text(exc.read(600)))[:200]
+        except Exception:  # noqa: BLE001 - error body is best-effort
+            detail = ""
+        suffix = f": {detail}" if detail else ""
+        raise _GenerateError(f"DeepSeek API returned HTTP {exc.code}{suffix}") from exc
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise _GenerateError(f"could not reach DeepSeek at {url} ({reason})") from exc
+    try:
+        data = json.loads(_body_text(raw))
+    except ValueError as exc:
+        raise _GenerateError("DeepSeek API returned invalid JSON") from exc
+    if not isinstance(data, dict):
+        raise _GenerateError("DeepSeek API returned an unexpected payload")
+    if data.get("error"):
+        raise _GenerateError(f"DeepSeek error: {_one_line(data.get('error'))[:200]}")
+    choices = data.get("choices") or []
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
+        raise _GenerateError("DeepSeek API response contained no choices")
+    message = choices[0].get("message") or {}
+    text = message.get("content") if isinstance(message, Mapping) else None
+    if not isinstance(text, str):
+        raise _GenerateError("DeepSeek API response contained no message content")
+    finish = _one_line(choices[0].get("finish_reason") or "")
+    done_reason = "length" if finish == "length" else (finish or "stop")
     return _clean_model_output(text), done_reason
 
 

@@ -526,7 +526,7 @@ class JihazTUI:
             self.console.print(Text("[!] AI is disabled in config; final brief and AI reasoning unavailable.", style=ALERT))
         else:
             ai_reasoning = self._confirm(
-                "Enable AI reasoning suggestions (each suggestion requires Y approval)?", default=False
+                "Enable AI reasoning suggestions (each suggestion requires Y approval)?", default=True
             )
         authorized = False
         if self.config.require_scope_confirmation:

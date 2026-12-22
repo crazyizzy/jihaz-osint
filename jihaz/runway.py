@@ -122,6 +122,12 @@ def valid_target_for(module: str, target: str) -> str | None:
             return text
         if module == "darkweb":
             return text
+        if module == "maigret":
+            return normalize_username(text)
+        if module == "holehe":
+            return normalize_email(text)
+        if module == "bbot":
+            return normalize_domain(text)
         if module in {"dorks", "search"}:
             return text
     except ValueError:

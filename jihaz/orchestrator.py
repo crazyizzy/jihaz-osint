@@ -684,13 +684,13 @@ class Orchestrator:
         authorized: bool = False,
         assume_yes: bool = False,
         interaction: str = "cli",
-        max_runs: int = 16,
-        max_depth: int = 3,
-        time_limit: float = 480.0,
+        max_runs: int = 30,
+        max_depth: int = 4,
+        time_limit: float = 1200.0,
         ai: bool = True,
         ai_reasoning: bool = False,
-        max_ai_rounds: int = 3,
-        max_ai_suggestions: int = 5,
+        max_ai_rounds: int = 4,
+        max_ai_suggestions: int = 6,
         requested_model: str | None = None,
         write_report: bool = True,
         case_name: str | None = None,
@@ -747,6 +747,19 @@ class Orchestrator:
         )
         emit = progress or (lambda _message: None)
         modules = discover_modules()
+        external_tools: dict[str, str] = {}
+        if ai_reasoning:
+            try:
+                for item in external.available_tools(versions=False):
+                    name = str(item.get("name", "") or "")
+                    if (
+                        item.get("available")
+                        and not item.get("interactive")
+                        and name in {"maigret", "holehe", "bbot"}
+                    ):
+                        external_tools[name] = str(item.get("target_label", "") or "")
+            except Exception:  # noqa: BLE001 - external engines are optional
+                external_tools = {}
         queue: list[RunwayStep] = initial_steps(clean_seeds)
         pending: set[tuple[str, str]] = {step.dedupe_key() for step in queue}
         queue.sort(key=lambda item: (-item.priority, item.depth, item.source))
@@ -792,11 +805,20 @@ class Orchestrator:
             if key in completed:
                 return
             completed.add(key)
-            try:
-                module = self._resolve_module(step.module)
-            except ValueError as exc:
-                skipped.append(f"{step.module} on {step.target}: {exc}")
-                return
+            is_external = step.module in external.ENGINES and step.module not in modules
+            module: Any = None
+            if is_external:
+                try:
+                    external.preflight_tool(step.module, http=self.http, options={})
+                except Exception as exc:  # noqa: BLE001
+                    skipped.append(f"{step.module} on {step.target}: {exc}")
+                    return
+            else:
+                try:
+                    module = self._resolve_module(step.module)
+                except ValueError as exc:
+                    skipped.append(f"{step.module} on {step.target}: {exc}")
+                    return
             emit(f"runway: {step.module} on {step.target}")
             started = utc_iso()
             ctx = ModuleContext(
@@ -807,9 +829,27 @@ class Orchestrator:
                 interactive=interaction in INTERACTIVE_KINDS,
             )
             try:
-                result = module.timed_run(ctx, step.target, {})
+                if is_external:
+                    ext_result = external.run_external_tool(
+                        case,
+                        step.module,
+                        step.target,
+                        http=self.http,
+                        config=self.config,
+                        console=self.console,
+                        echo=False,
+                        options=None,
+                        open_browser=False,
+                    )
+                    result = self._external_to_module_result(step.module, step.target, ext_result)
+                else:
+                    result = module.timed_run(ctx, step.target, {})
             except Exception as exc:  # noqa: BLE001 - never let one step abort the runway
-                result = module.result(step.target)
+                result = (
+                    ModuleResult(key=step.module, title=step.module, target=step.target)
+                    if is_external
+                    else module.result(step.target)
+                )
                 result.fail(f"{type(exc).__name__}: {exc}")
             finished = utc_iso()
             try:
@@ -875,10 +915,11 @@ class Orchestrator:
                 analysis_state = analyze_now()
                 queued_from_analysis = 0
                 candidates_for_ai: list[dict[str, Any]] = []
+                allowed_for_ai = set(modules.keys()) | set(external_tools.keys())
                 for candidate in analysis_state.get("candidate_steps") or []:
                     mod = str(candidate.get("module", "") or "").strip().lower()
                     target = str(candidate.get("target", "") or "").strip()
-                    if mod not in modules or not target:
+                    if mod not in allowed_for_ai or not target:
                         continue
                     try:
                         priority = int(candidate.get("priority", 50))
@@ -908,6 +949,46 @@ class Orchestrator:
                         )
                         if enqueue(step):
                             queued_from_analysis += 1
+                if ai_reasoning and external_tools:
+                    external_added = 0
+                    ext_pairs = {
+                        "maigret": {"username", "handle", "profile"},
+                        "holehe": {"email"},
+                        "bbot": {"domain", "host", "subdomain"},
+                    }
+                    for row in self._case_entities(case.name):
+                        if external_added >= 4:
+                            break
+                        etype = str(row.get("etype", "") or "").lower()
+                        val = str(row.get("val", "") or "").strip()
+                        if not val:
+                            continue
+                        for tool, etypes in ext_pairs.items():
+                            if tool not in external_tools or etype not in etypes:
+                                continue
+                            normalized_ext = valid_target_for(tool, val)
+                            if not normalized_ext:
+                                continue
+                            key = (tool, normalized_ext.lower())
+                            if key in completed or key in pending:
+                                continue
+                            if any(
+                                item["module"] == tool
+                                and item["target"].lower() == normalized_ext.lower()
+                                for item in candidates_for_ai
+                            ):
+                                continue
+                            candidates_for_ai.append(
+                                {
+                                    "module": tool,
+                                    "target": normalized_ext,
+                                    "reason": f"external engine {tool} (requires Y approval)",
+                                    "priority": 45,
+                                }
+                            )
+                            external_added += 1
+                            if external_added >= 4:
+                                break
                 if queued_from_analysis:
                     continue
 
@@ -938,7 +1019,7 @@ class Orchestrator:
                         config=self.config,
                         requested_model=requested_model,
                         max_suggestions=max_ai_suggestions,
-                        module_keys=sorted(modules.keys()),
+                        module_keys=sorted(allowed_for_ai),
                         candidates=candidates_for_ai,
                         progress=progress,
                     )
@@ -964,7 +1045,7 @@ class Orchestrator:
                     validated = validate_ai_suggestion(
                         mod_raw,
                         target_raw,
-                        allowed_modules=set(modules.keys()),
+                        allowed_modules=allowed_for_ai,
                         evidence_text=evidence_text,
                     )
                     if validated is None:

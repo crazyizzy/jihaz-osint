@@ -105,7 +105,8 @@ case archive (open dossier, export, delete, wipe-all), intel DB search, AI brief
 plans a bounded passive pass: initial modules by seed type, prioritized automatic pivots, repetitive
 evidence analysis, one case folder, one dossier, and one AI brief at the end.
 
-- Defaults: max 16 module runs, pivot depth 3, 480s wall-clock limit, 3 AI reasoning rounds; lead queue is
+- Defaults ("deep" profile): max 30 module runs, pivot depth 4, 1200s wall-clock limit, 4 AI reasoning rounds;
+  lead queue is
   priority-ordered and deduplicated, with a queue cap and budget/time checks.
 - Each pivot round runs the deterministic evidence analyst (`jihaz/analysis.py`): it corroborates entities
   across independent sources, scores confidence, builds identity/email hypotheses, highlights gaps and
@@ -114,8 +115,11 @@ evidence analysis, one case folder, one dossier, and one AI brief at the end.
 - Only passive internal modules run automatically (including `search` and `dorks`); external engines stay
   explicit and opt-in. Search result pages and external links are not fetched by search/dork modules.
 - `--max-runs`, `--max-depth`, `--time-limit`, `--no-report`, `--no-ai`, `--model`, `--case-name` and `--tor` are supported.
-- `--ai-reasoning` (interactive only) gives the local model the deterministic candidate lead list and asks it
-  to select up to N next steps. Every suggestion is validated against the module registry, allowed target
+- `--ai-reasoning` is on by default in interactive terminals (use `--no-ai-reasoning` to disable; skipped in
+  non-interactive/JSON runs because each suggestion requires Y approval). It gives the model the deterministic
+  candidate lead list and asks it to select up to N next steps. Candidates include passive modules plus
+  available non-interactive external engines (`maigret`, `holehe`, `bbot`) when AI reasoning is enabled.
+  Every suggestion is validated against the module registry, allowed target
   type, and candidate/evidence grounding, then requires explicit `Y` approval before it runs; declined,
   duplicate, and invalid suggestions are logged in the dossier. Tiny-model answers that echo candidate numbers
   instead of module names are mapped back to the validated candidate list.
@@ -140,6 +144,14 @@ evidence analysis, one case folder, one dossier, and one AI brief at the end.
 AI synthesis runs automatically on every module run (`osint run` and TUI module runs) using the local Ollama
 host (`http://127.0.0.1:11434` by default); it never routes model calls through Tor. Disable it per run with
 `--no-ai` or globally with `ai.enabled = false`; `osint ai <case>` and TUI `[Z]` re-run it manually.
+
+**Optional DeepSeek cloud models:** add a DeepSeek API token (config `deepseek_api_key = "..."`,
+`[ai] deepseek_api_key`, or env `DEEPSEEK_API_KEY` / `JIHAZ_DEEPSEEK_API_KEY`; base URL configurable via
+`ai.deepseek_base_url` / `JIHAZ_DEEPSEEK_BASE_URL`). Available DeepSeek models are `deepseek-chat` and
+`deepseek-reasoner`; once a key is configured they are preferred by default and selectable with `--model`.
+DeepSeek calls use `POST https://api.deepseek.com/chat/completions` with a Bearer token; sending prompts and
+OSINT telemetry to DeepSeek's cloud API leaves your machine, unlike local Ollama. Tokens are redacted from
+config dumps/logs.
 
 - Deterministic pre-filter: only stored entities and module result sections are supplied (raw module `raw`
   payloads and run JSON are excluded); secret-like values are redacted.
@@ -181,6 +193,7 @@ rate_limit = 0.5               # minimum seconds between requests to the same ho
 # abuseipdb_api_key = "..."
 # shodan_api_key = "..."
 # virustotal_api_key = "..."
+# deepseek_api_key = "..."   # enables deepseek-chat / deepseek-reasoner via api.deepseek.com
 
 [ai]
 enabled = true
@@ -203,7 +216,7 @@ grounding_check = true
 Environment overrides include `JIHAZ_BASE_DIR`, `JIHAZ_TOR`, `JIHAZ_TOR_HOST`, `JIHAZ_TOR_PORT`,
 `JIHAZ_RATE_LIMIT`, `JIHAZ_AI_MODEL`, `JIHAZ_AI_HOST`, `JIHAZ_AI_DISABLED`, and the token variables
 `GITHUB_TOKEN`, `HIBP_API_KEY`, `URLSCAN_API_KEY`, `ABUSEIPDB_API_KEY`, `SHODAN_API_KEY`,
-`VIRUSTOTAL_API_KEY` (prefixed `JIHAZ_` forms also accepted).
+`VIRUSTOTAL_API_KEY`, `DEEPSEEK_API_KEY` (prefixed `JIHAZ_` forms also accepted).
 
 ## Data layout
 

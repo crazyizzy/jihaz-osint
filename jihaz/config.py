@@ -44,6 +44,8 @@ class AIConfig:
     timeout: int = 180
     temperature: float = 0.1
     grounding_check: bool = True
+    deepseek_api_key: str | None = None
+    deepseek_base_url: str = "https://api.deepseek.com"
 
 
 @dataclass
@@ -73,6 +75,7 @@ class Config:
     abuseipdb_api_key: str | None = None
     shodan_api_key: str | None = None
     virustotal_api_key: str | None = None
+    deepseek_api_key: str | None = None
     # AI synthesis
     ai: AIConfig = field(default_factory=AIConfig)
 
@@ -82,6 +85,10 @@ class Config:
             self.db_path = self.base_dir / "intel.db"
         else:
             self.db_path = Path(self.db_path).expanduser()
+        if self.deepseek_api_key and not self.ai.deepseek_api_key:
+            self.ai.deepseek_api_key = self.deepseek_api_key
+        elif self.ai.deepseek_api_key and not self.deepseek_api_key:
+            self.deepseek_api_key = self.ai.deepseek_api_key
 
     # -- convenience accessors -------------------------------------------------
     @property
@@ -98,10 +105,13 @@ class Config:
         data: dict[str, Any] = {}
         for f in fields(self):
             value = getattr(self, f.name)
-            if f.name in {"github_token", "hibp_api_key", "urlscan_api_key", "abuseipdb_api_key", "shodan_api_key", "virustotal_api_key"}:
+            if f.name in {"github_token", "hibp_api_key", "urlscan_api_key", "abuseipdb_api_key", "shodan_api_key", "virustotal_api_key", "deepseek_api_key"}:
                 data[f.name] = "***" if value else None
             elif f.name == "ai":
-                data[f.name] = {k: ("***" if k in {"api_key"} else v) for k, v in value.__dict__.items()}
+                data[f.name] = {
+                    k: ("***" if (k in {"api_key", "deepseek_api_key"} and v) else v)
+                    for k, v in value.__dict__.items()
+                }
             elif isinstance(value, Path):
                 data[f.name] = str(value)
             else:
@@ -125,6 +135,7 @@ _ENV_MAP: dict[str, str] = {
     "JIHAZ_ABUSEIPDB_API_KEY": "abuseipdb_api_key",
     "JIHAZ_SHODAN_API_KEY": "shodan_api_key",
     "JIHAZ_VIRUSTOTAL_API_KEY": "virustotal_api_key",
+    "JIHAZ_DEEPSEEK_API_KEY": "deepseek_api_key",
     # conventional names too
     "GITHUB_TOKEN": "github_token",
     "HIBP_API_KEY": "hibp_api_key",
@@ -132,9 +143,11 @@ _ENV_MAP: dict[str, str] = {
     "ABUSEIPDB_API_KEY": "abuseipdb_api_key",
     "SHODAN_API_KEY": "shodan_api_key",
     "VIRUSTOTAL_API_KEY": "virustotal_api_key",
+    "DEEPSEEK_API_KEY": "deepseek_api_key",
     "JIHAZ_AI_HOST": "ai.host",
     "JIHAZ_AI_MODEL": "ai.model_override",
     "JIHAZ_AI_DISABLED": "ai.disabled",
+    "JIHAZ_DEEPSEEK_BASE_URL": "ai.deepseek_base_url",
 }
 
 _TRUE = {"1", "true", "yes", "on"}
