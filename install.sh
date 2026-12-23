@@ -90,7 +90,7 @@ say "[*] This installer does not edit shell rc files."
 
 say ""
 say "[*] Optional external engines (detected, never installed by this script):"
-for tool in maigret holehe bbot exiftool proxychains4; do
+for tool in maigret holehe bbot exiftool proxychains4 subfinder assetfinder amass sherlock theHarvester; do
     if command -v "$tool" >/dev/null 2>&1; then
         say "    [ok] ${tool}"
     else

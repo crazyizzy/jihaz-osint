@@ -1,6 +1,8 @@
 """External engine wrappers for JIHĀZ.
 
-Engines: ``maigret``, ``holehe``, ``bbot``, ``IG-detective`` and ``SpiderFoot``.
+Engines: ``maigret``, ``holehe``, ``bbot``, ``IG-detective``, ``SpiderFoot`` and the
+optional red-team/OSINT recon adapters ``subfinder``, ``assetfinder``, ``amass``,
+``sherlock`` and ``theHarvester``.
 
 Rules:
 * Nothing in this module installs binaries; missing tools are reported clearly.
@@ -9,8 +11,10 @@ Rules:
 * When Tor routing is enabled the command is wrapped in ``proxychains4 -q``;
   if proxychains4 is missing the tool is refused instead of leaking to clearnet.
 * Findings are extracted only from structured artifacts the tool itself wrote
-  (maigret JSON, holehe CSV, bbot output.json); otherwise only the target
-  finding and the raw log are kept.
+  (maigret JSON, holehe CSV, bbot output.json) or, for tools that only print to
+  stdout, from their own captured log/output file (subfinder, assetfinder, amass,
+  sherlock, theHarvester); otherwise only the target finding and the raw log
+  are kept.
 * SpiderFoot starts a local server on 127.0.0.1:5001 in its own session; an
   already-running server is reused and never killed.
 """
@@ -89,6 +93,46 @@ ENGINES: dict[str, dict[str, Any]] = {
         "target_kind": "optional",
         "interactive": False,
     },
+    "subfinder": {
+        "label": "Subfinder",
+        "binary": ("subfinder",),
+        "description": "Passive subdomain enumeration; subfinder output file is parsed.",
+        "target_label": "DOMAIN",
+        "target_kind": "domain",
+        "interactive": False,
+    },
+    "assetfinder": {
+        "label": "Assetfinder",
+        "binary": ("assetfinder",),
+        "description": "Passive subdomain enumeration (assetfinder --subs-only stdout parsed).",
+        "target_label": "DOMAIN",
+        "target_kind": "domain",
+        "interactive": False,
+    },
+    "amass": {
+        "label": "Amass",
+        "binary": ("amass",),
+        "description": "Passive OWASP Amass subdomain/asset enumeration; output file is parsed.",
+        "target_label": "DOMAIN",
+        "target_kind": "domain",
+        "interactive": False,
+    },
+    "sherlock": {
+        "label": "Sherlock",
+        "binary": ("sherlock",),
+        "description": "Username search across social networks; claimed profile URLs are parsed.",
+        "target_label": "USERNAME",
+        "target_kind": "username",
+        "interactive": False,
+    },
+    "theharvester": {
+        "label": "theHarvester",
+        "binary": ("theHarvester", "theharvester"),
+        "description": "Optional email/subdomain harvesting; emails and hosts from the log are parsed.",
+        "target_label": "DOMAIN",
+        "target_kind": "domain",
+        "interactive": False,
+    },
 }
 
 TOOL_ALIASES: dict[str, str] = {
@@ -100,6 +144,15 @@ TOOL_ALIASES: dict[str, str] = {
     "ig": "ig-detective",
     "spiderfoot": "spiderfoot",
     "spiderfoot-ui": "spiderfoot",
+    "subfinder": "subfinder",
+    "assetfinder": "assetfinder",
+    "asset-finder": "assetfinder",
+    "amass": "amass",
+    "sherlock": "sherlock",
+    "sherlock-project": "sherlock",
+    "theharvester": "theharvester",
+    "the-harvester": "theharvester",
+    "harvester": "theharvester",
 }
 
 # Presets we accept for bbot (validated against a fixed allow-list, not shell text).
@@ -244,6 +297,19 @@ def _version_for(key: str, path: str) -> str:
                 text = version_file.read_text(encoding="utf-8", errors="replace").strip()
                 match = re.search(r"([0-9][\w.\-]*)", text)
                 version = match.group(1) if match else text[:40]
+        elif key == "subfinder":
+            match = re.search(r"v?([0-9][\w.\-]*)", _run_version([path, "-version"]))
+            version = match.group(1) if match else ""
+        elif key == "amass":
+            match = re.search(r"v?([0-9][\w.\-]*)", _run_version([path, "-version"]))
+            version = match.group(1) if match else ""
+        elif key == "sherlock":
+            match = re.search(r"sherlock\s+v?([0-9][\w.\-]*)", _run_version([path, "--version"]), re.I)
+            version = match.group(1) if match else ""
+        elif key == "theharvester":
+            match = re.search(r"v?([0-9]+\.[0-9][\w.\-]*)", _run_version([path, "--help"], timeout=10.0))
+            version = match.group(1) if match else ""
+        # assetfinder has no version flag; probing its help is not useful.
         # IG-detective is an interactive menu program: never probe it with flags.
     except Exception:  # noqa: BLE001 - version probing is best effort
         version = ""
@@ -405,6 +471,40 @@ def build_command(
                 f"invalid bbot preset {preset!r}; choose one of: {', '.join(BBOT_PRESETS)}"
             )
         return [binary, "-t", normalized, "-p", preset, "-o", case_path, "-y", "--no-color"]
+    if key == "subfinder":
+        output = Path(case_path) / "subfinder.txt"
+        return [binary, "-d", normalized, "-o", str(output), "-silent"]
+    if key == "assetfinder":
+        return [binary, "--subs-only", normalized]
+    if key == "amass":
+        output = Path(case_path) / "amass.txt"
+        return [
+            binary,
+            "enum",
+            "-passive",
+            "-d",
+            normalized,
+            "-o",
+            str(output),
+            "-timeout",
+            "10",
+            "-nocolor",
+        ]
+    if key == "sherlock":
+        output = Path(case_path) / "sherlock.txt"
+        return [
+            binary,
+            normalized,
+            "--timeout",
+            "15",
+            "--no-color",
+            "--print-found",
+            "--local",
+            "--output",
+            str(output),
+        ]
+    if key == "theharvester":
+        return [binary, "-d", normalized, "-b", "all", "-l", "100"]
     if key == "ig-detective":
         return [binary]
     raise ExternalToolError(f"unsupported external tool: {tool!r}")
@@ -572,6 +672,16 @@ def _artifact_patterns(tool: str) -> tuple[str, ...]:
         return ("holehe_*_results.csv",)
     if tool == "bbot":
         return ("output.json",)
+    if tool == "subfinder":
+        return ("subfinder.txt",)
+    if tool == "assetfinder":
+        return ("assetfinder.log",)
+    if tool == "amass":
+        return ("amass.txt",)
+    if tool == "sherlock":
+        return ("sherlock.txt",)
+    if tool == "theharvester":
+        return ("theharvester.log",)
     return ()
 
 
@@ -769,6 +879,165 @@ def _parse_bbot(files: list[Path], target: str) -> tuple[list[Finding], list[str
     return findings, errors
 
 
+_OUTPUT_TOKEN_SPLIT_RE = re.compile(r"[\s,;\"'()\[\]{}<>]+")
+_TEXT_EMAIL_RE = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def _output_domain_tokens(line: str) -> list[str]:
+    """Extract normalised domain tokens from one line of tool output."""
+    tokens: list[str] = []
+    for raw in _OUTPUT_TOKEN_SPLIT_RE.split(line):
+        candidate = raw.strip().rstrip(".:")
+        if not candidate:
+            continue
+        try:
+            tokens.append(normalize_domain(candidate))
+        except ValueError:
+            continue
+    return tokens
+
+
+def _is_target_subdomain(clean: str, target: str) -> bool:
+    """True when ``clean`` is a strict subdomain of the validated target domain."""
+    return clean != target and clean.endswith("." + target)
+
+
+def _parse_subdomain_output(
+    files: list[Path], target: str, source: str
+) -> tuple[list[Finding], list[str]]:
+    """Parse plain subdomain lines from subfinder/assetfinder/amass artifacts or logs."""
+    findings: list[Finding] = []
+    errors: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for path in files[:3]:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            errors.append(f"{source} output unreadable ({path.name}): {type(exc).__name__}: {exc}")
+            continue
+        for raw_line in text.splitlines():
+            line = strip_ansi(raw_line).strip()
+            if not line or line.startswith(("#", "$")):
+                continue
+            for clean in _output_domain_tokens(line):
+                if not _is_target_subdomain(clean, target):
+                    continue
+                key = ("subdomain", clean)
+                if key in seen:
+                    continue
+                seen.add(key)
+                findings.append(
+                    Finding(
+                        "subdomain",
+                        clean,
+                        source,
+                        confidence="medium",
+                        detail=f"{source} passive subdomain output",
+                    )
+                )
+                if len(findings) >= MAX_PARSED_FINDINGS:
+                    return findings, errors
+    return findings, errors
+
+
+def _parse_sherlock_profiles(files: list[Path], username: str) -> tuple[list[Finding], list[str]]:
+    """Parse claimed profile URLs from sherlock's ``--output`` artifact."""
+    findings: list[Finding] = []
+    errors: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for path in files[:3]:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            errors.append(f"sherlock output unreadable ({path.name}): {type(exc).__name__}: {exc}")
+            continue
+        for raw_line in text.splitlines():
+            line = strip_ansi(raw_line).strip()
+            if not line or line.startswith(("#", "$")):
+                continue
+            for raw_token in line.split():
+                token = raw_token.strip("\"'<>[]()")
+                if not token.lower().startswith(("http://", "https://")):
+                    continue
+                try:
+                    clean = validate_http_url(token, allowed_schemes=("http", "https"))
+                except ValueError:
+                    continue
+                key = ("profile", clean)
+                if key in seen:
+                    continue
+                seen.add(key)
+                findings.append(
+                    Finding(
+                        "profile",
+                        clean,
+                        "sherlock",
+                        confidence="medium",
+                        detail=f"sherlock claimed profile for username {username}",
+                    )
+                )
+                if len(findings) >= MAX_PARSED_FINDINGS:
+                    return findings, errors
+    return findings, errors
+
+
+def _parse_theharvester_output(files: list[Path], target: str) -> tuple[list[Finding], list[str]]:
+    """Parse emails and target subdomains from theHarvester's captured log."""
+    findings: list[Finding] = []
+    errors: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for path in files[:3]:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            errors.append(f"theHarvester output unreadable ({path.name}): {type(exc).__name__}: {exc}")
+            continue
+        for raw_line in text.splitlines():
+            line = strip_ansi(raw_line).strip()
+            if not line or line.startswith(("#", "$")):
+                continue
+            for raw_email in _TEXT_EMAIL_RE.findall(line):
+                try:
+                    email = normalize_email(raw_email)
+                except ValueError:
+                    continue
+                key = ("email", email)
+                if key in seen:
+                    continue
+                seen.add(key)
+                findings.append(
+                    Finding(
+                        "email",
+                        email,
+                        "theharvester",
+                        confidence="medium",
+                        detail="email found in theHarvester output",
+                    )
+                )
+                if len(findings) >= MAX_PARSED_FINDINGS:
+                    return findings, errors
+            remainder = _TEXT_EMAIL_RE.sub(" ", line)
+            for clean in _output_domain_tokens(remainder):
+                if not _is_target_subdomain(clean, target):
+                    continue
+                key = ("subdomain", clean)
+                if key in seen:
+                    continue
+                seen.add(key)
+                findings.append(
+                    Finding(
+                        "subdomain",
+                        clean,
+                        "theharvester",
+                        confidence="medium",
+                        detail="host found in theHarvester output",
+                    )
+                )
+                if len(findings) >= MAX_PARSED_FINDINGS:
+                    return findings, errors
+    return findings, errors
+
+
 def _parse_artifacts(
     tool: str,
     case_path: Path,
@@ -782,6 +1051,12 @@ def _parse_artifacts(
         findings, errors = _parse_holehe(files, target)
     elif tool == "bbot":
         findings, errors = _parse_bbot(files, target)
+    elif tool in {"subfinder", "assetfinder", "amass"}:
+        findings, errors = _parse_subdomain_output(files, target, tool)
+    elif tool == "sherlock":
+        findings, errors = _parse_sherlock_profiles(files, target)
+    elif tool == "theharvester":
+        findings, errors = _parse_theharvester_output(files, target)
     else:
         findings, errors = [], []
     return files, findings, errors

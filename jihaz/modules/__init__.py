@@ -51,6 +51,14 @@ def discover_modules() -> dict[str, OSINTModule]:
             )
             if defines_module_class:
                 errors.append(f"{name}: no MODULE instance")
+    try:
+        from ..plugins import discover_plugins, merge_plugin_modules
+
+        plugins, plugin_errors = discover_plugins(reserved_keys=set(modules))
+        modules = merge_plugin_modules(modules, plugins)
+        errors.extend(plugin_errors)
+    except Exception as exc:  # noqa: BLE001 - plugin layer must not break core
+        errors.append(f"plugins: {type(exc).__name__}: {exc}")
     _DISCOVERY_ERRORS = errors
     return modules
 

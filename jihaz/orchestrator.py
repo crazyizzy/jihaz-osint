@@ -760,7 +760,7 @@ class Orchestrator:
                     if (
                         item.get("available")
                         and not item.get("interactive")
-                        and name in {"maigret", "holehe", "bbot"}
+                        and name != "spiderfoot"
                     ):
                         external_tools[name] = str(item.get("target_label", "") or "")
             except Exception:  # noqa: BLE001 - external engines are optional
@@ -958,11 +958,16 @@ class Orchestrator:
                     external_added = 0
                     ext_pairs = {
                         "maigret": {"username", "handle", "profile"},
+                        "sherlock": {"username", "handle", "profile"},
                         "holehe": {"email"},
                         "bbot": {"domain", "host", "subdomain"},
+                        "subfinder": {"domain", "host", "subdomain"},
+                        "assetfinder": {"domain", "host", "subdomain"},
+                        "amass": {"domain", "host"},
+                        "theharvester": {"domain"},
                     }
                     for row in self._case_entities(case.name):
-                        if external_added >= 4:
+                        if external_added >= 6:
                             break
                         etype = str(row.get("etype", "") or "").lower()
                         val = str(row.get("val", "") or "").strip()
@@ -992,7 +997,7 @@ class Orchestrator:
                                 }
                             )
                             external_added += 1
-                            if external_added >= 4:
+                            if external_added >= 6:
                                 break
                 if queued_from_analysis:
                     continue

@@ -21,7 +21,10 @@ No cloud API keys are required; optional providers activate only when you config
 - **AI briefs**: deterministic pre-filter → local Ollama map-reduce with untrusted-telemetry delimiters,
   truncation accounting, grounding guard and a deterministic fallback when a tiny model returns placeholder
   text. Default preferred model on this workstation is `huihui_ai/qwen2.5-abliterate:0.5b` (configurable).
-- **External engines** (optional): maigret, holehe, bbot, IG-detective, SpiderFoot wrappers with case logging.
+- **External engines** (optional): maigret, holehe, bbot, IG-detective, SpiderFoot plus red-team recon adapters
+  (subfinder, assetfinder, amass, sherlock, theHarvester) with case logging and JSON parsing.
+- **Local monitoring & analysis**: watchlists with new-finding diffs, graph/link statistics and shortest-path
+  queries, deterministic evidence analysis, and a trusted-local plugin SDK.
 - Verified with an offline test suite (see `tests/`) and a static repo/supply-chain audit (`docs/repo_audit.md`).
 
 ## Modules
@@ -65,6 +68,8 @@ shell rc files, or download any AI model. Run `osint tools` to see which optiona
 Optional external engines (detected at runtime, never auto-installed):
 `maigret`, `holehe`, `bbot`, `exiftool`, `IG-detective`, `SpiderFoot`, `proxychains4` (for wrapping
 external tools under Tor), and Ollama for AI briefs.
+Red-team recon adapters (also optional, detected in PATH): `subfinder`, `assetfinder`, `amass`, `sherlock`,
+`theHarvester` — passive recon only; no exploit/credential modules are installed or run.
 
 ## CLI
 
@@ -87,6 +92,12 @@ osint ai <case-name> --model <ollama-tag>           # synthesize a brief for a s
 osint cases list | show <case> | export <case> --format stix | delete <case> | wipe --yes
 osint db search "8.8.8.8" | stats
 osint graph                                         # writes ~/osint_cases/GRAPH.html
+osint graph --stats                                 # link/graph statistics + timeline
+osint graph --path nodeA nodeB                      # shortest path between entities/cases
+osint watch add domain example.com --interval 1440 --authorized
+osint watch list | run --authorized | remove <id>
+osint plugins                                       # list local plugin modules
+osint plugins --audit /path/to/plugin.py            # advisory static audit
 osint tor status | start | stop
 ```
 
@@ -124,6 +135,19 @@ evidence analysis, one case folder, one dossier, and one AI brief at the end.
   duplicate, and invalid suggestions are logged in the dossier. Tiny-model answers that echo candidate numbers
   instead of module names are mapped back to the validated candidate list.
 - TUI: `[R] RUNWAY` opens the seed form and the optional AI-reasoning toggle.
+
+## Watchlists, graph analysis and plugins
+
+- **Watchlists** (`osint watch ...`): store module/target pairs with an interval (5–43,200 min) in `intel.db`;
+  `osint watch run --authorized [--id N]` runs due watches, creates normal cases/dossiers, diffs findings
+  against cumulative `seen_values`, and reports new findings. No daemon is bundled — schedule `watch run`
+  with cron/systemd. Authorization is required on every run when scope confirmation is enabled.
+- **Graph analysis**: `osint graph --stats [--case NAME] [--json]` reports components, top-degree nodes,
+  isolated/cross-case entities and a timeline; `osint graph --path A B` prints a shortest link path.
+- **Plugin SDK**: local Python modules in `~/.config/jihaz/plugins` (or `JIHAZ_PLUGINS_DIR`) exposing
+  `MODULE = <OSINTModule>` are auto-discovered with collision protection and validation. Plugins are
+  arbitrary Python (no sandbox) — install only trusted files. See [docs/PLUGINS.md](docs/PLUGINS.md);
+  `osint plugins --audit FILE` gives advisory static warnings.
 
 ## Authorization & operational security
 
@@ -240,6 +264,8 @@ python3 -m unittest discover -s tests -v
 ```
 
 The suite is offline: stdlib `unittest` with fake HTTP clients, temporary directories and no network calls.
+CI runs the offline suite on Python 3.11–3.13 via `.github/workflows/ci.yml`. Opt-in network contract checks:
+`JIHAZ_LIVE=1 python3 -m unittest discover -s tests -p 'test_live_contract.py' -v` or `python3 scripts/live_smoke.py`.
 
 ## Provenance / repo audit
 

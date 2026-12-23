@@ -842,21 +842,247 @@ def _cmd_ai(args: argparse.Namespace) -> int:
 # -- graph ----------------------------------------------------------------------
 def _cmd_graph(args: argparse.Namespace) -> int:
     config = load_config(_config_path(args))
+    json_mode = bool(getattr(args, "json", False))
     try:
-        orch, console = _make_orchestrator(config, json_mode=False)
+        orch, console = _make_orchestrator(config, json_mode=json_mode)
     except OrchestratorError as exc:
         return _fail(str(exc), code=1)
     try:
+        if getattr(args, "stats", False) or getattr(args, "path", None):
+            from .graphlib import graph_stats, shortest_path, timeline
+
+            if getattr(args, "case", None):
+                try:
+                    orch.manager.case_path(args.case)
+                except ValueError as exc:
+                    return _fail(str(exc), code=2)
+                entities = orch.db.entities_for_case(args.case, limit=5000)
+            else:
+                entities = orch.db.query_entities("", limit=5000)
+            cases = orch.db.list_cases(limit=500)
+            if getattr(args, "path", None):
+                start, end = args.path
+                found = shortest_path(entities, start, end, cases=cases)
+                if json_mode:
+                    _emit_json({"path": found})
+                    return 0
+                out = console or Console()
+                if not found:
+                    out.print(Text("NO PATH FOUND BETWEEN THOSE NODES.", style=STEEL))
+                    return 0
+                out.print(Text(" ─▶ ".join(safe_text(node.get("label") or node.get("id"), 80) for node in found), style=WHITE))
+                out.print(Text(f"PATH LENGTH :: {len(found) - 1} edge(s)", style=STEEL))
+                return 0
+            stats = graph_stats(entities, cases=cases)
+            if json_mode:
+                _emit_json({"stats": stats, "timeline": timeline(entities, limit=50)})
+                return 0
+            out = console or Console()
+            for name, lines in (stats.get("sections") or {}).items():
+                out.print(Text(f"━━ {safe_text(name)} ━━", style=CRIMSON))
+                for line in lines:
+                    out.print(Text(safe_text(line, 300), style=WHITE))
+            tl = timeline(entities, limit=20)
+            if tl:
+                out.print(Text("━━ TIMELINE ━━", style=CRIMSON))
+                for line in tl:
+                    out.print(Text(safe_text(line, 300), style=STEEL))
+            return 0
         path = orch.build_graph()
     except OrchestratorError as exc:
         return _fail(str(exc), code=1)
     finally:
         orch.close()
+    if json_mode:
+        _emit_json({"graph": str(path) if path is not None else None})
+        return 0
     assert console is not None
     if path is None:
         console.print(Text("NO ENTITIES LOGGED YET — RUN AN OPERATION FIRST.", style=STEEL))
         return 0
     console.print(Text(f"[✓] TACTICAL NEXUS WRITTEN :: {path}", style=WHITE))
+    return 0
+
+
+# -- watchlists -----------------------------------------------------------------
+def _watch_run_payload(result: dict[str, Any]) -> dict[str, Any]:
+    """Keep the machine-readable parts of a watch run result."""
+    watch_row = result.get("watch") or {}
+    return {
+        "watch": watch_row,
+        "case": result.get("case"),
+        "status": result.get("status"),
+        "error": result.get("error", ""),
+        "new_count": len(result.get("new_findings") or []),
+        "new_findings": result.get("new_findings") or [],
+        "total_findings": result.get("total_findings"),
+        "dossier_path": result.get("dossier_path"),
+    }
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    from . import watch
+
+    action = getattr(args, "watch_command", None)
+    json_mode = bool(getattr(args, "json", False))
+    config = load_config(_config_path(args))
+    try:
+        if action == "add":
+            options = parse_options(getattr(args, "option", []) or [])
+            row = watch.add_watch(
+                config,
+                args.module,
+                args.target,
+                interval_minutes=args.interval,
+                options=options,
+                authorized=bool(args.authorized),
+            )
+            if json_mode:
+                _emit_json(row)
+                return 0
+            console = Console()
+            console.print(
+                Text(
+                    f"[✓] WATCH #{row.get('id')} ADDED :: {safe_text(args.module)} on {safe_text(args.target)} "
+                    f"(every {row.get('interval_minutes')} min)",
+                    style=WHITE,
+                )
+            )
+            return 0
+        if action == "list":
+            rows = watch.list_watches(config)
+            if json_mode:
+                _emit_json(rows)
+                return 0
+            console = Console()
+            if not rows:
+                console.print(Text("NO WATCHES.", style=STEEL))
+                return 0
+            _print_table(
+                console,
+                ["ID", "MODULE", "TARGET", "EVERY_MIN", "DUE", "LAST", "NEXT", "NEW"],
+                [
+                    [
+                        row.get("id", ""), row.get("module", ""), row.get("target", ""),
+                        row.get("interval_minutes", ""), row.get("due", ""),
+                        row.get("last_run_at") or "", row.get("next_run_at") or "",
+                        row.get("last_new_count", ""),
+                    ]
+                    for row in rows
+                ],
+                title="WATCHLISTS",
+            )
+            return 0
+        if action == "remove":
+            removed = watch.remove_watch(config, args.id)
+            if json_mode:
+                _emit_json({"removed": bool(removed), "id": args.id})
+                return 0
+            console = Console()
+            console.print(
+                Text(f"[✓] WATCH #{args.id} REMOVED" if removed else f"WATCH #{args.id} NOT FOUND",
+                     style=WHITE if removed else ALERT)
+            )
+            return 0 if removed else 1
+        if action == "run":
+            if args.tor:
+                config.tor_enabled = True
+            try:
+                orch, console = _make_orchestrator(config, json_mode=json_mode)
+            except OrchestratorError as exc:
+                return _fail(str(exc), code=1)
+            try:
+                if args.tor:
+                    orch.start_tor()
+                if args.id is not None:
+                    selected = watch.get_watch(config, args.id)
+                    if selected is None:
+                        return _fail(f"watch not found: {args.id}", code=2)
+                    results = [
+                        watch.run_watch(
+                            orch,
+                            selected,
+                            authorized=bool(args.authorized),
+                            write_report=not args.no_report,
+                            ai=bool(args.ai),
+                            config=config,
+                        )
+                    ]
+                else:
+                    results = watch.run_due(
+                        config,
+                        orch,
+                        authorized=bool(args.authorized),
+                        write_report=not args.no_report,
+                        ai=bool(args.ai),
+                    )
+            except (ScopeNotConfirmed, PathSafetyError, TorUnavailable, ValueError) as exc:
+                return _fail(str(exc), code=2)
+            except OrchestratorError as exc:
+                return _fail(str(exc), code=1)
+            finally:
+                orch.close()
+            if json_mode:
+                _emit_json([_watch_run_payload(item) for item in results])
+                return 0
+            console = console or Console()
+            if not results:
+                console.print(Text("NO DUE WATCHES.", style=STEEL))
+                return 0
+            for item in results:
+                row = item.get("watch") or {}
+                console.rule(f"WATCH #{row.get('id')} :: {row.get('module')} on {row.get('target')}", style=CRIMSON)
+                if item.get("error"):
+                    console.print(Text(f"[!] {safe_text(item['error'], 400)}", style=ALERT))
+                console.print(
+                    Text(
+                        f"STATUS :: {safe_text(item.get('status', ''))}   NEW :: {len(item.get('new_findings') or [])}   "
+                        f"TOTAL :: {item.get('total_findings', '')}",
+                        style=WHITE,
+                    )
+                )
+                for line in watch.format_new_findings(item, limit=20).splitlines():
+                    console.print(Text(safe_text(line, 300), style=WHITE))
+            return 0
+    except watch.WatchError as exc:
+        return _fail(str(exc), code=1)
+    except ValueError as exc:
+        return _fail(str(exc), code=2)
+    return _fail(f"unknown watch action: {action!r}", code=2)
+
+
+# -- plugins --------------------------------------------------------------------
+def _cmd_plugins(args: argparse.Namespace) -> int:
+    from .plugins import audit_plugin_file, plugin_status
+
+    json_mode = bool(getattr(args, "json", False))
+    audit_file = getattr(args, "audit", None)
+    if audit_file:
+        warnings = audit_plugin_file(audit_file)
+        if json_mode:
+            _emit_json({"path": audit_file, "warnings": warnings})
+            return 0
+        console = Console()
+        if not warnings:
+            console.print(Text(f"[✓] NO ADVISORY WARNINGS :: {safe_text(audit_file)}", style=WHITE))
+        else:
+            for line in warnings:
+                console.print(Text(f"[!] {safe_text(line, 300)}", style=ALERT))
+        return 0
+    rows = plugin_status()
+    if json_mode:
+        _emit_json(rows)
+        return 0
+    console = Console()
+    if not rows:
+        console.print(Text("NO PLUGINS FOUND (directory: ~/.config/jihaz/plugins or JIHAZ_PLUGINS_DIR).", style=STEEL))
+        return 0
+    _print_table(
+        console,
+        ["KEY", "NAME", "PATH", "ERROR"],
+        [[row.get("key", ""), row.get("name", ""), row.get("path", ""), row.get("error", "")] for row in rows],
+        title="PLUGINS",
+    )
     return 0
 
 
@@ -1200,7 +1426,43 @@ def build_parser() -> argparse.ArgumentParser:
     # graph
     graph_p = sub.add_parser("graph", help="build the interactive nexus graph")
     _add_config_option(graph_p)
+    graph_p.add_argument("--stats", action="store_true", help="print graph/link statistics instead of writing HTML")
+    graph_p.add_argument("--path", nargs=2, metavar=("START", "END"), help="show shortest path between two nodes")
+    graph_p.add_argument("--case", default=None, metavar="NAME", help="restrict stats/path analysis to one case")
+    graph_p.add_argument("--json", action="store_true", help="print pure JSON")
     graph_p.set_defaults(handler=_cmd_graph)
+
+    # watchlists
+    watch_p = sub.add_parser("watch", help="manage scheduled passive OSINT watchlists")
+    _add_config_option(watch_p)
+    watch_sub = watch_p.add_subparsers(dest="watch_command", metavar="ACTION")
+    w_add = watch_sub.add_parser("add", help="add a watch (module + target)")
+    _add_config_option(w_add)
+    w_add.add_argument("module", help="module key (see 'modules')")
+    w_add.add_argument("target", help="target value for the module")
+    w_add.add_argument("--interval", type=int, default=1440, metavar="MINUTES", help="interval minutes, 5-43200 (default 1440)")
+    w_add.add_argument("--option", action="append", default=[], metavar="KEY=VALUE", help="module option (repeatable)")
+    w_add.add_argument("--authorized", action="store_true", help="record authorization metadata for this watch")
+    w_add.add_argument("--json", action="store_true", help="print pure JSON")
+    w_add.set_defaults(handler=_cmd_watch)
+    w_list = watch_sub.add_parser("list", help="list watches and due state")
+    _add_config_option(w_list)
+    w_list.add_argument("--json", action="store_true", help="print pure JSON")
+    w_list.set_defaults(handler=_cmd_watch)
+    w_remove = watch_sub.add_parser("remove", help="remove one watch")
+    _add_config_option(w_remove)
+    w_remove.add_argument("id", type=int, help="watch id")
+    w_remove.add_argument("--json", action="store_true", help="print pure JSON")
+    w_remove.set_defaults(handler=_cmd_watch)
+    w_run = watch_sub.add_parser("run", help="run due watches or one watch id")
+    _add_config_option(w_run)
+    w_run.add_argument("--id", type=int, default=None, help="run only this watch id")
+    w_run.add_argument("--authorized", action="store_true", help="confirm authorization for these targets")
+    w_run.add_argument("--json", action="store_true", help="print pure JSON")
+    w_run.add_argument("--no-report", action="store_true", help="do not write dossiers")
+    w_run.add_argument("--ai", action="store_true", help="synthesize an AI brief for each run")
+    w_run.add_argument("--tor", action="store_true", help="route through Tor (verified, no fallback)")
+    w_run.set_defaults(handler=_cmd_watch)
 
     # tor
     tor_p = sub.add_parser("tor", help="inspect/control Tor routing")
@@ -1226,6 +1488,12 @@ def build_parser() -> argparse.ArgumentParser:
     tools_p.add_argument("--json", action="store_true", help="print pure JSON")
     tools_p.add_argument("--refresh", action="store_true", help="re-probe tool versions")
     tools_p.set_defaults(handler=_cmd_tools)
+
+    plugins_p = sub.add_parser("plugins", help="inspect or audit local plugin modules")
+    _add_config_option(plugins_p)
+    plugins_p.add_argument("--audit", metavar="FILE", default=None, help="advisory static audit of one plugin file")
+    plugins_p.add_argument("--json", action="store_true", help="print pure JSON")
+    plugins_p.set_defaults(handler=_cmd_plugins)
 
     # external
     ext_p = sub.add_parser("external", help="run an external engine inside a case")
