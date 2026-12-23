@@ -263,7 +263,12 @@ class Orchestrator:
             kwargs["ai_brief"] = ai_brief
             kwargs["ai_model"] = ai_model
         try:
-            return Path(write_dossier(case, results, entities, runs, **kwargs)), ""
+            case_payload: Any = case
+            if not isinstance(case, dict) and hasattr(case, "name"):
+                row = self.db.get_case(str(case.name))
+                if row:
+                    case_payload = self._case_info(case, str(row.get("status") or "open"))
+            return Path(write_dossier(case_payload, results, entities, runs, **kwargs)), ""
         except Exception as exc:  # noqa: BLE001
             return None, f"failed to write dossier: {type(exc).__name__}: {exc}"
 
@@ -1030,11 +1035,40 @@ class Orchestrator:
                     suggestions_log.append(
                         {"module": "", "target": "", "reason": f"AI reasoning unavailable: {err}", "status": "error"}
                     )
-                    break
-                if not suggestions:
+                elif not suggestions:
                     suggestions_log.append(
                         {"module": "", "target": "", "reason": "AI proposed no additional steps", "status": "none"}
                     )
+                if err or not suggestions:
+                    # Fallback to high-confidence deterministic candidates when the
+                    # tiny model cannot produce a valid selection; external engines
+                    # still require explicit AI/Y approval and are never auto-run.
+                    fallback_added = 0
+                    for candidate in sorted(
+                        candidates_for_ai,
+                        key=lambda item: -int(item.get("priority", 0) or 0),
+                    ):
+                        if int(candidate.get("priority", 0) or 0) < 70:
+                            continue
+                        mod = str(candidate.get("module", "") or "").lower()
+                        target = str(candidate.get("target", "") or "")
+                        if mod not in modules or not target:
+                            continue
+                        step = RunwayStep(
+                            module=mod,
+                            target=target,
+                            reason=f"fallback after AI reasoning failure: {candidate.get('reason', '')}".strip(),
+                            depth=0,
+                            source="analysis",
+                            priority=int(candidate.get("priority", 70) or 70),
+                        )
+                        if enqueue(step):
+                            fallback_added += 1
+                            suggestions_log.append({**candidate, "status": "fallback-queued"})
+                        if fallback_added >= 4:
+                            break
+                    if fallback_added:
+                        continue
                     break
                 evidence_text = "\n".join(str(row.get("val", "")) for row in entities_now)
                 evidence_text += "\n" + "\n".join(str(item.get("target", "")) for item in candidates_for_ai)

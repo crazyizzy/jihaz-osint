@@ -110,9 +110,40 @@ class IntelDB:
             except sqlite3.DatabaseError:
                 pass
             conn.executescript(_SCHEMA)
+            migrated = False
+            columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(entities)").fetchall()
+            }
+            if columns:
+                if "confidence" not in columns:
+                    conn.execute(
+                        "ALTER TABLE entities ADD COLUMN confidence TEXT NOT NULL DEFAULT 'medium'"
+                    )
+                    migrated = True
+                if "detail" not in columns:
+                    conn.execute(
+                        "ALTER TABLE entities ADD COLUMN detail TEXT NOT NULL DEFAULT ''"
+                    )
+                    migrated = True
+                try:
+                    conn.execute(
+                        "DELETE FROM entities WHERE id NOT IN "
+                        "(SELECT MIN(id) FROM entities GROUP BY case_name, etype, val, src)"
+                    )
+                    conn.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_entities_unique "
+                        "ON entities(case_name, etype, val, src)"
+                    )
+                except sqlite3.DatabaseError:
+                    pass
             if self._fts:
                 try:
                     conn.executescript(_FTS_SCHEMA)
+                    if migrated:
+                        try:
+                            conn.execute("INSERT INTO entities_fts(entities_fts) VALUES('rebuild')")
+                        except sqlite3.DatabaseError:
+                            pass
                 except sqlite3.OperationalError:
                     self._fts = False
 

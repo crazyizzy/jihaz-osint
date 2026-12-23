@@ -65,7 +65,7 @@ _HANDLE_LIKE_RE = re.compile(r"^[A-Za-z0-9._-]{3,64}$")
 # Source classification.  Checked in this order; substrings are matched against
 # the lower-cased, single-line source attribution only (never the detail text,
 # which often contains words like "profile" for authoritative API findings).
-_ECHO_SOURCES = ("target validation",)
+_ECHO_SOURCES = ("target validation", "dorks generator", "dorks")
 _SELF_REPORTED_SOURCES = (
     "profile", "self-reported", "self reported", "claimed", "bio",
     "pushevent", "push event", "user-supplied", "operator-supplied",
@@ -1353,13 +1353,33 @@ def analyze_evidence(
         "Facts are observed value/source pairs; hypotheses and candidate steps are inferences."
     )
 
+    def _org_only(item: dict[str, Any]) -> bool:
+        etypes = {
+            str(entity.get("etype", "")).lower()
+            for entity in (item.get("entities") or [])
+            if isinstance(entity, Mapping)
+        }
+        return bool(etypes) and etypes <= {"org"}
+
+    org_hypotheses = [
+        item for item in hypotheses if item["kind"] == "identity" and _org_only(item)
+    ]
+    if org_hypotheses:
+        org_text = "; ".join(
+            f"{_single_line(item['value'], 50)} [{item['confidence']}]"
+            for item in org_hypotheses[:8]
+        )
+        summary_lines.append(
+            _fit(f"Organisation/infrastructure entities (not personal identity): {org_text}")
+        )
+
     identity_lines = [
         _fit(
             f"[{item['confidence']}] {_single_line(item['value'], 70)} ({item['kind']}) — "
             f"{_single_line(item['reason'], 110)}"
         )
         for item in hypotheses
-        if item["kind"] in {"identity", "handle"}
+        if item["kind"] in {"identity", "handle"} and not _org_only(item)
     ]
     if not identity_lines:
         identity_lines = ["No person or handle candidates identified."]
